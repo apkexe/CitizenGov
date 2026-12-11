@@ -17,10 +17,11 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from app.config import DEMO_MODE
 from app.data_ingestion.embeddings import VectorStore
 from app.watchdog.agent import call_llm
 from app.prompts.templates import RAG_SYSTEM_PROMPT, format_contracts_as_context
-from app.rag.query_analyzer import analyze_query
+from app.rag.retriever import retrieve_contracts
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("rag_evaluator")
@@ -47,23 +48,10 @@ Output ONLY a JSON object with exactly these keys:
 
 def ask_rag(question: str, vs: VectorStore) -> str:
     """Run the full RAG pipeline for a single question."""
-    analysis = analyze_query(question)
-    filters = analysis.get("filters", {})
-    semantic_query = analysis.get("semantic_query", question)
-
-    try:
-        relevant_contracts = vs.hybrid_search(
-            query=semantic_query,
-            where_filters=filters if filters else None,
-            n_results=50,
-        )
-    except Exception:
-        relevant_contracts = vs.search_contracts(question, n_results=20)
-
+    relevant_contracts = retrieve_contracts(question, vs)
     if not relevant_contracts:
         return "Δεν βρέθηκαν σχετικά αποτελέσματα."
 
-    relevant_contracts = vs.rerank_results(relevant_contracts, question, top_k=15)
     context_text = format_contracts_as_context(relevant_contracts)
     user_prompt = f"Context:\n{context_text}\n\nQuestion: {question}"
 
@@ -103,6 +91,9 @@ def main():
     parser.add_argument("--input", default=os.path.join(os.path.dirname(__file__), "questions.csv"))
     parser.add_argument("--output", default=os.path.join(os.path.dirname(__file__), "results.csv"))
     args = parser.parse_args()
+
+    if DEMO_MODE:
+        sys.exit("No LLM credentials in .env (demo mode): answers and scores would be simulated. Aborting.")
 
     # Load questions
     with open(args.input, "r", encoding="utf-8") as f:
@@ -155,8 +146,9 @@ def main():
         writer.writeheader()
         writer.writerows(results)
 
-    # Summary
+    # Summary (score 0 = the answer or its scoring failed; reported separately)
     scores = [r["score"] for r in results if r["score"] > 0]
+    failed = len(results) - len(scores)
     avg = sum(scores) / len(scores) if scores else 0
     dist = {s: scores.count(s) for s in range(1, 6)}
 
@@ -164,11 +156,13 @@ def main():
     logger.info(f"EVALUATION COMPLETE — {len(results)} questions")
     logger.info(f"Average Score: {avg:.2f}/5")
     logger.info(f"Distribution: {dist}")
+    logger.info(f"Failed (excluded from the average): {failed}")
     logger.info(f"Results saved to {args.output}")
     logger.info("=" * 60)
 
     print(f"\nAverage Score: {avg:.2f}/5")
     print(f"Distribution: 5={dist.get(5,0)} | 4={dist.get(4,0)} | 3={dist.get(3,0)} | 2={dist.get(2,0)} | 1={dist.get(1,0)}")
+    print(f"Failed (excluded from the average): {failed}")
 
 
 if __name__ == "__main__":

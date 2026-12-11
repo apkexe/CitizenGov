@@ -1,11 +1,11 @@
 import streamlit as st
 import logging
-from typing import List, Dict
 
 from app.data_ingestion.embeddings import VectorStore
+from app.config import DEMO_MODE
 from app.watchdog.agent import call_llm
 from app.prompts.templates import RAG_SYSTEM_PROMPT, format_contracts_as_context
-from app.rag.query_analyzer import analyze_query
+from app.rag.retriever import retrieve_contracts
 
 # Configure basic logging
 logging.basicConfig(level=logging.INFO)
@@ -124,34 +124,14 @@ if prompt := st.chat_input("Ρωτήστε για δημόσιες δαπάνε�
         message_placeholder = st.empty()
         message_placeholder.markdown("Αναζήτηση στη βάση γνώσεων...")
 
-        # 1. Query Analysis
-        analysis = analyze_query(prompt)
-        filters = analysis.get("filters", {})
-        semantic_query = analysis.get("semantic_query", prompt)
-
-        logger.info(f"Query: '{prompt}' → filters={filters}, semantic='{semantic_query}'")
-
-        # 2. Hybrid Search
-        try:
-            relevant_contracts = vs.hybrid_search(
-                query=semantic_query,
-                where_filters=filters if filters else None,
-                n_results=50,
-            )
-        except Exception as e:
-            logger.error(f"Hybrid search failed: {e}")
-            relevant_contracts = vs.search_contracts(prompt, n_results=20)
-
-        logger.info(f"Retrieved {len(relevant_contracts)} contracts before reranking.")
+        # 1-3. Query analysis, hybrid search, re-ranking
+        relevant_contracts = retrieve_contracts(prompt, vs)
 
         if not relevant_contracts:
             response_text = "Δεν βρέθηκαν σχετικά αποτελέσματα για το ερώτημά σας."
             message_placeholder.markdown(response_text)
             st.session_state.messages.append({"role": "assistant", "content": response_text})
         else:
-            # 3. Re-rank
-            relevant_contracts = vs.rerank_results(relevant_contracts, prompt, top_k=15)
-
             orgs = set(c.get("organization", "") for c in relevant_contracts)
             risks = [c.get("risk_level", "") for c in relevant_contracts]
             logger.info(f"After reranking: {len(relevant_contracts)} contracts, orgs={orgs}, risks={risks}")
@@ -160,23 +140,30 @@ if prompt := st.chat_input("Ρωτήστε για δημόσιες δαπάνε�
             context_text = format_contracts_as_context(relevant_contracts)
             user_prompt = f"Context:\n{context_text}\n\nQuestion: {prompt}"
 
-            # 5. Ask LLM
+            # 5. Ask LLM (in demo mode there is none: show what retrieval found)
             message_placeholder.markdown("Ανάλυση δεδομένων...")
-            try:
-                answer = call_llm(RAG_SYSTEM_PROMPT, user_prompt)
-            except Exception as e:
-                logger.error(f"Chat LLM Error: {e}")
-                answer = f"Σφάλμα επικοινωνίας με το AI.\n\nΔεδομένα που βρέθηκαν:\n{context_text}"
+            if DEMO_MODE:
+                answer = (
+                    "**Λειτουργία επίδειξης** – δεν έχουν οριστεί στοιχεία πρόσβασης σε LLM στο `.env`. "
+                    f"Οι σχετικότερες αποφάσεις που βρέθηκαν:\n\n{context_text}"
+                )
+            else:
+                try:
+                    answer = call_llm(RAG_SYSTEM_PROMPT, user_prompt)
+                except Exception as e:
+                    logger.error(f"Chat LLM Error: {e}")
+                    answer = f"Σφάλμα επικοινωνίας με το AI.\n\nΔεδομένα που βρέθηκαν:\n{context_text}"
 
             # 6. Render
             message_placeholder.markdown(answer)
             st.session_state.messages.append({"role": "assistant", "content": answer})
 
 # Sidebar
-st.sidebar.markdown("""
+contract_count = f"{vs.collection.count():,}".replace(",", ".")
+st.sidebar.markdown(f"""
 ### CitizenGov
 
-Αυτόνομο σύστημα ελέγχου με ΤΝ που παρακολουθεί **~10.000 πραγματικές αποφάσεις** από 7 Ελληνικά Υπουργεία μέσω [Διαύγειας](https://diavgeia.gov.gr/).
+Αυτόνομο σύστημα ελέγχου με ΤΝ που παρακολουθεί **{contract_count} πραγματικές αποφάσεις** από 7 Ελληνικά Υπουργεία μέσω [Διαύγειας](https://diavgeia.gov.gr/).
 
 ---
 
@@ -193,6 +180,6 @@ st.sidebar.markdown("""
 
 **Τεχνολογία:**
 - ChromaDB + Sentence-Transformers
-- GPT-5.1 Έλεγχος & RAG
+- GPT-5.x (Azure OpenAI) Έλεγχος & RAG
 - Υβριδική Αναζήτηση + Επανακατάταξη
 """)
