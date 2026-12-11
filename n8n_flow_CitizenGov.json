@@ -1,5 +1,19 @@
 {
+  "name": "CitizenGov: Diavgeia contracts to CitizenGov",
   "nodes": [
+    {
+      "name": "Monitored Ministries",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        64,
+        112
+      ],
+      "id": "5f0c7f4e-4b1e-4c8e-9d43-6a1e2b7c9a10",
+      "parameters": {
+        "jsCode": "// One item per monitored ministry, so each is queried separately and gets an equal share\n// (same list as ORG_ID_TO_LABEL in app/data_ingestion/scraper.py).\nconst PER_MINISTRY = 8;  // latest Δ.1 decisions fetched per ministry and run\nconst ministries = ['6', '15', '100054486', '100054489', '100054492', '100056663', '100081880'];\nreturn ministries.map(organizationUid => ({ json: { organizationUid, size: PER_MINISTRY } }));"
+      }
+    },
     {
       "parameters": {
         "url": "https://diavgeia.gov.gr/opendata/search/advanced.json",
@@ -8,11 +22,11 @@
           "parameters": [
             {
               "name": "q",
-              "value": "organizationUid:[\"6\", \"15\", \"100054486\", \"100054489\", \"100054492\", \"100056663\", \"100081880\"] AND decisionTypeUid:[\"Δ.1\"]"
+              "value": "=organizationUid:\"{{ $json.organizationUid }}\" AND decisionTypeUid:\"Δ.1\""
             },
             {
               "name": "size",
-              "value": "50"
+              "value": "={{ $json.size }}"
             },
             {
               "name": "sort",
@@ -20,13 +34,20 @@
             }
           ]
         },
-        "options": {}
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 300
+            }
+          }
+        }
       },
       "name": "Fetch Selected Contracts",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.1,
       "position": [
-        64,
+        288,
         112
       ],
       "id": "2b1a6d61-0757-4cbf-9e70-c2e15d04eab3"
@@ -37,10 +58,10 @@
         "options": {}
       },
       "name": "Isolate Individual Contracts",
-      "type": "n8n-nodes-base.itemLists",
-      "typeVersion": 3,
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1.1,
       "position": [
-        288,
+        512,
         112
       ],
       "id": "cb1f260d-343b-4e71-89e4-62606f6323d2"
@@ -48,17 +69,17 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://localhost:8001/api/ingest",
+        "url": "={{ ($env.CITIZENGOV_API_URL || 'http://localhost:8001') + '/api/ingest' }}",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"ada\": \"{{ $json.ada }}\",\n  \"subject\": \"{{ $json.subject.replace(/\\n/g, ' ').replace(/\"/g, '\\\\\"') }}\",\n  \"issue_date\": \"{{ $json.issueDate }}\",\n  \"contractor\": \"{{ ($json.extraFieldValues.person?.[0]?.name || $json.extraFieldValues.sponsorName || 'Unknown').replace(/\\n/g, ' ').replace(/\"/g, '\\\\\"') }}\",\n  \"budget\": {{ $json.extraFieldValues.awardAmount?.amount || $json.extraFieldValues.amountWithTaxes || 0 }},\n  \"organization\": \"{{ ($json.organizationLabel || 'Unknown').replace(/\\n/g, ' ').replace(/\"/g, '\\\\\"') }}\"\n}",
+        "jsonBody": "={\n  \"ada\": \"{{ $json.ada }}\",\n  \"subject\": \"{{ $json.subject.replace(/\\n/g, ' ').replace(/\"/g, '\\\\\"') }}\",\n  \"issue_date\": \"{{ $json.issueDate }}\",\n  \"contractor\": \"{{ ($json.extraFieldValues.person?.[0]?.name || $json.extraFieldValues.sponsorName || 'Unknown').replace(/\\n/g, ' ').replace(/\"/g, '\\\\\"') }}\",\n  \"budget\": {{ $json.extraFieldValues.awardAmount?.amount || $json.extraFieldValues.amountWithTaxes || 0 }},\n  \"organization_id\": \"{{ $json.organizationId }}\",\n  \"organization\": \"{{ ($json.organizationLabel || 'Unknown').replace(/\\n/g, ' ').replace(/\"/g, '\\\\\"') }}\"\n}",
         "options": {}
       },
       "name": "POST to CitizenGov Backend",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.1,
       "position": [
-        512,
+        736,
         112
       ],
       "id": "8d3e7944-adde-4b3b-b0f5-b6f8caa015ff"
@@ -122,7 +143,7 @@
       "main": [
         [
           {
-            "node": "Fetch Selected Contracts",
+            "node": "Monitored Ministries",
             "type": "main",
             "index": 0
           }
@@ -130,6 +151,17 @@
       ]
     },
     "Polling Trigger (5m)": {
+      "main": [
+        [
+          {
+            "node": "Monitored Ministries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Monitored Ministries": {
       "main": [
         [
           {

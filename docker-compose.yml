@@ -6,7 +6,7 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      - chroma_data:/chroma/chroma
+      - chroma_data:/chroma/chroma  # embeddings live in this Docker volume
     networks:
       - citizengov_network
     restart: unless-stopped
@@ -20,6 +20,7 @@ services:
   app:
     image: ghcr.io/apkexe/citizengov:latest
     build: .
+    pull_policy: build  # always build this checkout; never run an older published image
     container_name: citizengov_app
     ports:
       - "8501:8501"   # Streamlit Dashboard
@@ -28,16 +29,42 @@ services:
       chromadb:
         condition: service_healthy
     environment:
-      - LLM_PROVIDER=${LLM_PROVIDER:-openai}
+      - LLM_PROVIDER=${LLM_PROVIDER:-azure}
+      - AZURE_OPENAI_API_KEY=${AZURE_OPENAI_API_KEY:-}
+      - AZURE_OPENAI_ENDPOINT=${AZURE_OPENAI_ENDPOINT:-}
+      - AZURE_OPENAI_DEPLOYMENT=${AZURE_OPENAI_DEPLOYMENT:-}
+      - AZURE_OPENAI_API_VERSION=${AZURE_OPENAI_API_VERSION:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_MODEL=${OPENAI_MODEL:-gpt-5.1}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - LLM_MODEL=${LLM_MODEL:-}
       - CHROMA_HOST=chromadb
       - CHROMA_PORT=8000
-      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-all-MiniLM-L6-v2}
+      - CHROMA_COLLECTION=${CHROMA_COLLECTION:-procurement_contracts}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-paraphrase-multilingual-MiniLM-L12-v2}
     networks:
       - citizengov_network
+    restart: unless-stopped
+
+  # n8n workflow automation (optional): docker-compose --profile n8n up -d
+  # Editor on http://localhost:5678. Import n8n_flow_CitizenGov.json there.
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:3.5.5
+    profiles: ["n8n"]
+    container_name: citizengov_n8n
+    ports:
+      - "5678:5678"
+    environment:
+      - CITIZENGOV_API_URL=http://app:8000  # the workflow posts here (service name, container port)
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false  # let the workflow read CITIZENGOV_API_URL
+      - GENERIC_TIMEZONE=Europe/Athens
+      - TZ=Europe/Athens
+    volumes:
+      - n8n_data:/home/node/.n8n  # workflows, credentials and execution history
+    networks:
+      - citizengov_network
+    depends_on:
+      - app
     restart: unless-stopped
 
 networks:
@@ -46,3 +73,4 @@ networks:
 
 volumes:
   chroma_data:
+  n8n_data:
