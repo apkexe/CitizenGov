@@ -5,6 +5,7 @@ Reads from environment variables with sensible defaults for demo mode.
 
 import os
 from pathlib import Path
+from typing import Optional
 from dotenv import load_dotenv
 
 # ── Paths ────────────────────────────────────────────────────────────────
@@ -15,33 +16,65 @@ load_dotenv(PROJECT_ROOT / ".env")
 DATA_DIR = PROJECT_ROOT / "data"
 SAMPLE_CONTRACTS_PATH = DATA_DIR / "sample_contracts.json"
 
-# ── LLM / OpenRouter (fallback) ─────────────────────────────────────────
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-LLM_MODEL = os.getenv("LLM_MODEL", "mistralai/mistral-7b-instruct")
-LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
-LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "1024"))
 
-# ── OpenAI (primary – for GPT-5.1) ─────────────────────────────────────
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_BASE_URL = "https://api.openai.com/v1"
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.1")
+def _env(name: str, default: str = "") -> str:
+    """Read an environment variable, treating an empty value as unset
+    (docker-compose passes `${VAR:-}` through as an empty string)."""
+    return os.getenv(name) or default
+
 
 # ── Provider selection ──────────────────────────────────────────────────
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai")  # "openai" or "openrouter"
+LLM_PROVIDER = _env("LLM_PROVIDER", "azure")  # "azure", "openai" or "openrouter"
+LLM_TEMPERATURE = float(_env("LLM_TEMPERATURE", "0.1"))  # not sent to Azure (GPT-5.x accepts only the default)
+LLM_TIMEOUT = float(_env("LLM_TIMEOUT", "120"))  # seconds
+
+# ── Azure OpenAI (primary) ──────────────────────────────────────────────
+AZURE_OPENAI_API_KEY = _env("AZURE_OPENAI_API_KEY")
+AZURE_OPENAI_ENDPOINT = _env("AZURE_OPENAI_ENDPOINT")  # e.g. https://<resource>.openai.azure.com
+AZURE_OPENAI_DEPLOYMENT = _env("AZURE_OPENAI_DEPLOYMENT")  # your deployment name, not the model name
+AZURE_OPENAI_API_VERSION = _env("AZURE_OPENAI_API_VERSION", "2025-04-01-preview")
+
+# ── OpenAI ──────────────────────────────────────────────────────────────
+OPENAI_API_KEY = _env("OPENAI_API_KEY")
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+OPENAI_MODEL = _env("OPENAI_MODEL", "gpt-5.1")
+
+# ── OpenRouter (fallback) ───────────────────────────────────────────────
+OPENROUTER_API_KEY = _env("OPENROUTER_API_KEY")
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+LLM_MODEL = _env("LLM_MODEL", "openai/gpt-oss-120b:free")
 
 # ── Embeddings ───────────────────────────────────────────────────────────
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
-CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "500"))
-CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "50"))
+# Multilingual model: the data and the questions are Greek.
+EMBEDDING_MODEL = _env("EMBEDDING_MODEL", "paraphrase-multilingual-MiniLM-L12-v2")
 
 # ── ChromaDB ─────────────────────────────────────────────────────────────
-CHROMA_HOST = os.getenv("CHROMA_HOST", "localhost")
-CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8000"))
-CHROMA_COLLECTION = os.getenv("CHROMA_COLLECTION", "procurement_contracts")
+CHROMA_HOST = _env("CHROMA_HOST", "localhost")
+CHROMA_PORT = int(_env("CHROMA_PORT", "8000"))
+CHROMA_COLLECTION = _env("CHROMA_COLLECTION", "procurement_contracts")
 
 # ── Watchdog rules ───────────────────────────────────────────────────────
-ANOMALY_MULTIPLIER = float(os.getenv("ANOMALY_MULTIPLIER", "3.0"))  # 300%
+ANOMALY_MULTIPLIER = float(_env("ANOMALY_MULTIPLIER", "3.0"))  # 300%
+
+
+def resolve_provider(provider: str, azure_ready: bool, openai_ready: bool, openrouter_ready: bool) -> Optional[str]:
+    """Pick the LLM provider to call: the requested one if it is configured,
+    otherwise OpenRouter if it has a key, otherwise None (demo mode)."""
+    if provider == "azure" and azure_ready:
+        return "azure"
+    if provider == "openai" and openai_ready:
+        return "openai"
+    if openrouter_ready:
+        return "openrouter"
+    return None
+
+
+ACTIVE_PROVIDER = resolve_provider(
+    LLM_PROVIDER,
+    azure_ready=bool(AZURE_OPENAI_API_KEY and AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_DEPLOYMENT),
+    openai_ready=bool(OPENAI_API_KEY),
+    openrouter_ready=bool(OPENROUTER_API_KEY),
+)
 
 # ── Demo mode flag ───────────────────────────────────────────────────────
-DEMO_MODE = not bool(OPENROUTER_API_KEY) and not bool(OPENAI_API_KEY)
+DEMO_MODE = ACTIVE_PROVIDER is None

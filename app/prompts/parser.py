@@ -21,6 +21,7 @@ def parse_llm_response(response_text: str, max_retries: int = 3, original_prompt
     """
     Attempts to parse exactly one JSON object from the LLM response.
     If it fails Pydantic validation, it asks the LLM to fix it.
+    max_retries counts attempts including the first: 3 means up to 2 corrective re-calls.
     """
     current_attempt = 1
     current_text = response_text
@@ -66,8 +67,6 @@ Error details: {str(e)}
 
 You MUST output ONLY a valid JSON object. Fix the errors and try again.
 """
-            # We must import inside the function to avoid circular imports.
-            # But we passed the `call_llm` function into this module. Wait, let's just make sure we handle that loop properly.
             logger.info("Retrying LLM call with error feedback...")
             current_text = _fallback_call(retry_prompt)
             current_attempt += 1
@@ -75,7 +74,7 @@ You MUST output ONLY a valid JSON object. Fix the errors and try again.
     return None
 
 def _fallback_call(prompt: str) -> str:
-    """Helper to do the LLM call for a retry"""
+    """Helper to do the LLM call for a retry (imported here: agent imports this module)."""
     from app.watchdog.agent import call_llm
     from app.prompts.templates import WATCHDOG_SYSTEM_PROMPT
     return call_llm(system_prompt=WATCHDOG_SYSTEM_PROMPT, user_prompt=prompt)
