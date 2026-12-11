@@ -64,10 +64,13 @@ RAG_SYSTEM_PROMPT = """
 """
 
 
-def _format_date(date_value) -> str:
+def format_date(date_value) -> str:
     """Convert various date formats to human-readable string."""
     if not date_value:
         return ""
+    # n8n sends the Diavgeia timestamp as a string of digits
+    if isinstance(date_value, str) and date_value.isdigit():
+        date_value = int(date_value)
     # Unix timestamp in milliseconds
     if isinstance(date_value, (int, float)) and date_value > 1_000_000_000:
         try:
@@ -79,6 +82,14 @@ def _format_date(date_value) -> str:
     return str(date_value)
 
 
+def _cell(value, limit: int = 0) -> str:
+    """Make a value safe for a markdown table cell, optionally shortened."""
+    text = str(value or "").replace("|", "/").replace("\n", " ")
+    if limit and len(text) > limit:
+        text = text[:limit - 3] + "..."
+    return text
+
+
 def format_contracts_as_context(contracts):
     """
     Formats a list of contract dicts as a structured markdown table for
@@ -88,8 +99,8 @@ def format_contracts_as_context(contracts):
         return "No contracts found."
 
     lines = [
-        "| ID | Ανάδοχος | Ποσό | Risk | Φορέας | Ημερομηνία | Περιγραφή |",
-        "|---|---|---|---|---|---|---|",
+        "| ID | Ανάδοχος | Ποσό | Risk | Αιτιολόγηση κινδύνου | Φορέας | Ημερομηνία | Περιγραφή |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for c in contracts:
         budget = c.get("budget", 0)
@@ -98,23 +109,16 @@ def format_contracts_as_context(contracts):
         except (ValueError, TypeError):
             budget_str = str(budget)
 
-        desc = str(c.get("description", ""))
-        # Allow more text for Greek descriptions which carry critical detail
-        if len(desc) > 300:
-            desc = desc[:297] + "..."
-        # Escape pipe characters in all fields
-        desc = desc.replace("|", "/")
-
-        date_str = _format_date(c.get("date", ""))
-
         lines.append(
-            f"| {c.get('id', '')} "
-            f"| {c.get('contractor', '').replace('|', '/')} "
+            f"| {_cell(c.get('id'))} "
+            f"| {_cell(c.get('contractor'))} "
             f"| {budget_str} "
-            f"| {c.get('risk_level', '')} "
-            f"| {c.get('organization', '').replace('|', '/')} "
-            f"| {date_str} "
-            f"| {desc} |"
+            f"| {_cell(c.get('risk_level'))} "
+            f"| {_cell(c.get('risk_summary'), 250)} "
+            f"| {_cell(c.get('organization'))} "
+            f"| {format_date(c.get('date', ''))} "
+            # Allow more text for Greek descriptions which carry critical detail
+            f"| {_cell(c.get('description'), 300)} |"
         )
 
     return "\n".join(lines)

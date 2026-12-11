@@ -3,6 +3,7 @@ import pandas as pd
 import plotly.express as px
 
 from app.data_ingestion.embeddings import VectorStore
+from app.prompts.templates import format_date
 
 st.set_page_config(page_title="Χάρτης Ελέγχου | CitizenGov", page_icon="🏛️", layout="wide")
 
@@ -62,17 +63,9 @@ st.markdown("""
 
 @st.cache_data(ttl=600)
 def load_all_data():
-    vs = VectorStore()
-    result = vs.collection.get(include=["metadatas", "documents"])
-    if not result or not result.get("ids"):
-        return pd.DataFrame()
-    contracts = []
-    for i, doc_id in enumerate(result["ids"]):
-        c = result["metadatas"][i].copy()
-        c["id"] = doc_id
-        doc_text = result["documents"][i] if result["documents"] else ""
-        c["description"] = doc_text.split("Description: ")[-1].split(" Organization:")[0] if doc_text else ""
-        contracts.append(c)
+    contracts = VectorStore().list_contracts()
+    for c in contracts:
+        c["date"] = format_date(c.get("date"))
     return pd.DataFrame(contracts)
 
 
