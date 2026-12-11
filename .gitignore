@@ -1,10 +1,19 @@
 # Virtual environment
 myvenv/
+.venv/
 .claude/
+
+# Secrets: the real .env never leaves your machine (.env.example is committed)
+.env
 *.env
+
+# Python bytecode
+__pycache__/
+*.pyc
+
 *.pdf
 thought.md
 *.log
-*.gitignore
-*.dockerignore
 
+# macOS
+.DS_Store

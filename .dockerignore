@@ -1,0 +1,12 @@
+# Keep secrets, local environments and build junk out of the image.
+.env
+*.env
+myvenv/
+.venv/
+.git/
+.claude/
+__pycache__/
+*.pyc
+*.log
+*.pdf
+.DS_Store
