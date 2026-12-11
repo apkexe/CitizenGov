@@ -7,10 +7,13 @@ Usage:
     python scripts/fetch_diavgeia.py --mock              # Use mock data instead
     python scripts/fetch_diavgeia.py --mode api          # POST to FastAPI backend
     python scripts/fetch_diavgeia.py --limit 10          # Limit to 10 contracts
+    python scripts/fetch_diavgeia.py --limit 14000 --save-cache   # Also overwrite the committed cache
+    python scripts/fetch_diavgeia.py --from-cache        # Re-ingest the committed cache
 """
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -20,7 +23,9 @@ import requests
 # Ensure project root is on path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.data_ingestion.scraper import _infer_category, fetch_contracts
+from app.data_ingestion.scraper import (
+    DIAVGEIA_ADVANCED_URL, ORG_ID_TO_LABEL, fetch_contracts, parse_decision,
+)
 from app.data_ingestion.embeddings import VectorStore
 from app.watchdog.rules import evaluate_rules
 from app.watchdog.agent import audit_contracts
@@ -31,19 +36,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("fetch_diavgeia")
 
-DIAVGEIA_ADVANCED_URL = "https://diavgeia.gov.gr/opendata/search/advanced.json"
 BACKEND_URL = "http://localhost:8001/api/ingest"
-
-# Mapping of Diavgeia organization IDs to human-readable names
-ORG_ID_TO_LABEL = {
-    "6": "Υπουργείο Εθνικής Άμυνας",
-    "15": "Υπουργείο Οικονομικών",
-    "100054486": "Υπουργείο Ψηφιακής Διακυβέρνησης",
-    "100054489": "Υπουργείο Προστασίας του Πολίτη",
-    "100054492": "Υπουργείο Εσωτερικών",
-    "100056663": "Υπουργείο Μετανάστευσης και Ασύλου",
-    "100081880": "Υπουργείο Παιδείας, Θρησκευμάτων και Αθλητισμού",
-}
 
 
 def _fetch_decision_text(ada):
@@ -63,51 +56,12 @@ def _parse_decisions(decisions, fetch_text=False):
     """Parse a list of Diavgeia decision objects into contract dicts."""
     contracts = []
     for decision in decisions:
-        extra = decision.get("extraFieldValues") or {}
-
-        # Budget: Δ.1 uses awardAmount, Β types use amountWithTaxes/amountWithVAT
-        award = extra.get("awardAmount") or {}
-        budget = award.get("amount", 0) if isinstance(award, dict) else 0
-        if not budget:
-            budget = extra.get("amountWithTaxes", 0)
-        if not budget:
-            vat_obj = extra.get("amountWithVAT") or {}
-            budget = vat_obj.get("amount", 0) if isinstance(vat_obj, dict) else 0
-
-        # Contractor: Δ.1 uses person[] array, Β types use sponsorName
-        contractor = "Unknown"
-        persons = extra.get("person") or []
-        if persons and isinstance(persons, list):
-            names = [p.get("name", "") for p in persons if p.get("name")]
-            if names:
-                contractor = ", ".join(names)
-        if contractor == "Unknown":
-            contractor = (extra.get("sponsorName") or "Unknown").replace("\n", " ")
-
-        # Resolve organization label from ID mapping
-        org_id = str(decision.get("organizationId", ""))
-        org_label = ORG_ID_TO_LABEL.get(org_id, decision.get("organizationLabel") or "Unknown")
-
-        ada = decision.get("ada", "")
-
-        # Optionally fetch full decision text
         decision_text = ""
+        ada = decision.get("ada", "")
         if fetch_text and ada:
             decision_text = _fetch_decision_text(ada)
             time.sleep(0.2)  # Rate limit
-
-        subject = (decision.get("subject") or "").replace("\n", " ")
-
-        contract = {
-            "id": ada,
-            "contractor": contractor,
-            "budget": float(budget or 0),
-            "date": decision.get("issueDate", ""),
-            "description": f"{subject} | {decision_text[:500]}" if decision_text else subject,
-            "organization": org_label,
-            "category": _infer_category(subject),
-        }
-        contracts.append(contract)
+        contracts.append(parse_decision(decision, decision_text))
     return contracts
 
 
@@ -157,7 +111,7 @@ def _fetch_for_org(org_uid, org_label, per_org_limit, fetch_text=False):
 
 def fetch_from_diavgeia(limit=50, fetch_text=False):
     """Fetch contracts from Diavgeia, balanced equally across all monitored ministries."""
-    per_org = limit // len(ORG_ID_TO_LABEL)
+    per_org = math.ceil(limit / len(ORG_ID_TO_LABEL))
     logger.info(f"Fetching {per_org} contracts from each of {len(ORG_ID_TO_LABEL)} ministries ({limit} total)...")
 
     all_contracts = []
@@ -168,6 +122,7 @@ def fetch_from_diavgeia(limit=50, fetch_text=False):
         logger.info(f"  Got {len(org_contracts)} from {org_label} ({named} with named contractor)")
         all_contracts.extend(org_contracts)
 
+    all_contracts = all_contracts[:limit]
     named_total = sum(1 for c in all_contracts if c["contractor"] != "Unknown")
     logger.info(f"Total fetched: {len(all_contracts)} contracts ({named_total} with named contractors).")
     return all_contracts
@@ -176,7 +131,7 @@ def fetch_from_diavgeia(limit=50, fetch_text=False):
 CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audited_contracts_cache.json")
 
 
-def ingest_direct(contracts):
+def ingest_direct(contracts, save_cache=False):
     """Run the full pipeline locally (rules -> AI audit -> ChromaDB)."""
     total = len(contracts)
 
@@ -190,10 +145,12 @@ def ingest_direct(contracts):
     logger.info("Running AI audit on flagged contracts...")
     contracts = audit_contracts(contracts)
 
-    # Cache audited contracts so we can skip fetch+audit on re-run
-    with open(CACHE_PATH, "w", encoding="utf-8") as f:
-        json.dump(contracts, f, ensure_ascii=False, indent=2)
-    logger.info(f"Cached {len(contracts)} audited contracts to {CACHE_PATH}")
+    # Cache audited contracts so we can skip fetch+audit on re-run.
+    # Opt-in: the committed cache is what Docker loads on first start.
+    if save_cache:
+        with open(CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(contracts, f, ensure_ascii=False, indent=2)
+        logger.info(f"Cached {len(contracts)} audited contracts to {CACHE_PATH}")
 
     logger.info("Storing in ChromaDB...")
     vs = VectorStore()
@@ -237,6 +194,8 @@ def main():
                         help="Skip fetch+audit, load previously cached contracts and store in ChromaDB")
     parser.add_argument("--fetch-text", action="store_true",
                         help="Also fetch full decision text from Diavgeia (slower, ~0.2s per decision)")
+    parser.add_argument("--save-cache", action="store_true",
+                        help=f"Overwrite {os.path.basename(CACHE_PATH)} with the audited contracts (direct mode only)")
     args = parser.parse_args()
 
     if args.from_cache:
@@ -271,7 +230,7 @@ def main():
         return
 
     if args.mode == "direct":
-        ingest_direct(contracts)
+        ingest_direct(contracts, save_cache=args.save_cache)
     else:
         ingest_via_api(contracts)
 
