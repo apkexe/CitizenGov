@@ -10,7 +10,7 @@ echo "Waiting for ChromaDB at ${CHROMA_HOST:-chromadb}:${CHROMA_PORT:-8000}..."
 until python -c "
 import urllib.request
 try:
-    urllib.request.urlopen('http://${CHROMA_HOST:-chromadb}:${CHROMA_PORT:-8000}/api/v1/heartbeat')
+    urllib.request.urlopen('http://${CHROMA_HOST:-chromadb}:${CHROMA_PORT:-8000}/api/v2/heartbeat')
     print('ChromaDB is ready.')
 except Exception as e:
     print(f'Not ready: {e}')

@@ -253,7 +253,7 @@ The RAG system prompt instructs the LLM to:
 ## Prerequisites
 
 1. **Docker Desktop** — Required for ChromaDB (and for running the whole app in containers).
-2. **Python 3.10–3.12** (64-bit) — The Docker image uses Python 3.10. Newer versions (3.13, 3.14) have no pre-built packages for the pinned dependencies, so `pip install` tries to compile them and fails.
+2. **Python 3.11–3.14** (64-bit) — The Docker image uses Python 3.14. Every pinned dependency ships pre-built packages for these versions; Python 3.10 is too old for the pinned numpy and pandas.
 3. **An Azure OpenAI deployment** (recommended) — Endpoint, API key and deployment name of a GPT-5.x chat model. Alternatively an OpenAI key, or an OpenRouter key for free models.
 
 ---
@@ -271,13 +271,13 @@ cd CitizenGov
 
 ```powershell
 # Windows — create (first time only), then activate (every time)
-py -3.12-64 -m venv myvenv
+py -3.14-64 -m venv myvenv
 .\myvenv\Scripts\Activate.ps1
 ```
 
 ```bash
-# macOS / Linux — uv downloads Python 3.10 if it is missing
-uv venv --seed -p 3.10 .venv
+# macOS / Linux — uv downloads Python 3.14 if it is missing
+uv venv --seed -p 3.14 .venv
 source .venv/bin/activate
 ```
 
@@ -323,7 +323,7 @@ AZURE_OPENAI_API_VERSION=2025-04-01-preview
 
 ### Where the embeddings are stored
 
-ChromaDB runs as the `chromadb` service in `docker-compose.yml` (image `chromadb/chroma:0.5.5`). The embeddings and metadata live in the Docker named volume `chroma_data` (shown by `docker volume ls` as `citizengov_chroma_data`), mounted at `/chroma/chroma` in the container. Nothing is written to the repository. The volume survives restarts and `docker-compose down`; only `docker-compose down -v` deletes it.
+ChromaDB runs as the `chromadb` service in `docker-compose.yml` (image `chromadb/chroma:1.5.9`; the server version must match `chromadb-client` in `requirements.txt`). The embeddings and metadata live in the Docker named volume `chroma_store` (shown by `docker volume ls` as `citizengov_chroma_store`), mounted at `/data` in the container. Nothing is written to the repository. The volume survives restarts and `docker-compose down`; only `docker-compose down -v` deletes it.
 
 ---
 
@@ -348,7 +348,7 @@ docker-compose up -d chromadb
 Wait a few seconds for it to become healthy. Verify with:
 
 ```powershell
-curl http://localhost:8000/api/v1/heartbeat
+curl http://localhost:8000/api/v2/heartbeat
 ```
 
 ### Terminal 2: Start the FastAPI Backend
@@ -517,18 +517,18 @@ The `eval/` directory contains an automated evaluation framework that measures t
 python eval/evaluate_rag.py
 ```
 
-### Results (3,284 contracts, Azure OpenAI, 2026-12-09)
+### Results (3,399 contracts, Azure OpenAI, Python 3.14, 2026-12-10)
 
 | Metric | Value |
 |---|---|
 | **Average Score** | **4.33 / 5** |
-| Score 5 (Perfect) | 8 questions |
-| Score 4 (Good) | 5 questions |
-| Score 3 (Acceptable) | 1 question |
-| Score 2 (Poor) | 1 question |
+| Score 5 (Perfect) | 9 questions |
+| Score 4 (Good) | 4 questions |
+| Score 3 (Acceptable) | 0 questions |
+| Score 2 (Poor) | 2 questions |
 | Score 1 (Fail) | 0 questions |
 
-The reference answers in `eval/questions.csv` are taken from the shipped dataset; an earlier score of 3.67/5 was measured against references from a different data snapshot. The two weakest answers: a ministry with no High-risk contracts (the model wrongly said it had no contracts at all), and a contract whose description is too generic for semantic search to find.
+The reference answers in `eval/questions.csv` are taken from the shipped dataset; an earlier score of 3.67/5 was measured against references from a different data snapshot. The two weakest answers: listing all 17 High-risk contracts (the context holds at most 15), and a ministry with no High-risk contracts (the model wrongly said it had no contracts at all).
 
 Note that questions requiring aggregation across the full dataset (totals, counts across all 3,284 contracts) are hard for this design: the RAG window retrieves 50 contracts and re-ranks to 15.
 

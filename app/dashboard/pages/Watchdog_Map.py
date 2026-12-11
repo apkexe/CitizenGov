@@ -149,7 +149,7 @@ else:
 
     st.dataframe(
         display_df.style.apply(highlight_risk, axis=1),
-        use_container_width=True,
+        width="stretch",
         height=400,
     )
 
@@ -183,7 +183,7 @@ else:
                 font=dict(color='#1d1d1b'),
                 legend_title_text='Κίνδυνος',
             )
-            st.plotly_chart(fig_bar, use_container_width=True)
+            st.plotly_chart(fig_bar, width="stretch")
 
         with chart_col2:
             st.markdown("### Κατανομή Κινδύνου")
@@ -201,4 +201,4 @@ else:
                 font=dict(color='#1d1d1b'),
                 legend_title_text='Κίνδυνος',
             )
-            st.plotly_chart(fig_pie, use_container_width=True)
+            st.plotly_chart(fig_pie, width="stretch")

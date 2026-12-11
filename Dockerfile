@@ -1,18 +1,15 @@
 # CitizenGov – AI-Powered Public Procurement Watchdog
-FROM python:3.10-slim
+FROM python:3.14-slim
 
 WORKDIR /app
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
 # Install Python dependencies (cached layer).
+# Pre-built wheels only: every pinned package ships one for Python 3.14, so nothing is compiled.
 # CPU-only PyTorch first: the default wheels bundle several GB of CUDA libraries the app never uses.
 COPY requirements.txt .
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
- && pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --only-binary=:all: torch \
+        --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+ && pip install --no-cache-dir --only-binary=:all: -r requirements.txt
 
 # Pre-download the embedding model so first startup is faster
 # (keep in step with EMBEDDING_MODEL in .env / docker-compose.yml)

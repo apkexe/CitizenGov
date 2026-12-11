@@ -1,17 +1,18 @@
 services:
   # ChromaDB Vector Database
   chromadb:
-    image: chromadb/chroma:0.5.5
+    image: chromadb/chroma:1.5.9  # must match chromadb-client in requirements.txt
     container_name: citizengov_chroma
     ports:
       - "8000:8000"
     volumes:
-      - chroma_data:/chroma/chroma  # embeddings live in this Docker volume
+      - chroma_store:/data  # embeddings live in this Docker volume
     networks:
       - citizengov_network
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/heartbeat')"]
+      # The image has bash but no curl or python
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8000 && printf 'GET /api/v2/heartbeat HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -72,5 +73,5 @@ networks:
     driver: bridge
 
 volumes:
-  chroma_data:
+  chroma_store:
   n8n_data:
