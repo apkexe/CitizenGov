@@ -1,6 +1,6 @@
 # CitizenGov - AI-Powered Public Procurement Watchdog
 
-CitizenGov is an AI-powered transparency platform that monitors Greek public sector contracts for signs of fraud, waste, and financial irregularities. It ingests procurement data from [Diavgeia](https://diavgeia.gov.gr/), runs automated anomaly detection, performs AI-driven auditing via GPT-5.1, and presents the results through an interactive Streamlit dashboard with a RAG chat interface.
+CitizenGov is an AI-powered transparency platform that monitors Greek public sector contracts for signs of fraud, waste, and financial irregularities. It ingests procurement data from [Diavgeia](https://diavgeia.gov.gr/), runs automated anomaly detection, performs AI-driven auditing via GPT-5.x on Azure OpenAI, and presents the results through an interactive Streamlit dashboard with a RAG chat interface.
 
 Built for **Netcompany Hackathon Thessaloniki 2026** — Challenge 2: AI-Powered Knowledge Base System.
 
@@ -28,7 +28,7 @@ CitizenGov follows a four-stage pipeline architecture:
 
 ```
   Diavgeia API                    Rule Engine              AI Watchdog Agent
-  (or n8n workflow)               (anomaly flagging)       (GPT-5.1 via OpenAI)
+  (or n8n workflow)               (anomaly flagging)       (GPT-5.x via Azure OpenAI)
        |                               |                         |
        v                               v                         v
  +-----------+    +-----------+    +-----------+    +----------+    +-------------+
@@ -46,7 +46,7 @@ CitizenGov follows a four-stage pipeline architecture:
 
 **Data layer:** ChromaDB vector database stores contract embeddings alongside structured metadata (budget, risk level, organization, contractor, date). This enables both semantic search and metadata-filtered retrieval through a single store.
 
-**Compute layer:** A FastAPI backend exposes REST endpoints for contract ingestion. An n8n workflow (or standalone scripts) feeds data into the pipeline. The pipeline evaluates rule-based anomaly flags, then escalates suspicious contracts to GPT-5.1 for deeper analysis.
+**Compute layer:** A FastAPI backend exposes REST endpoints for contract ingestion. An n8n workflow (or standalone scripts) feeds data into the pipeline. The pipeline evaluates rule-based anomaly flags, then escalates suspicious contracts to the LLM (Azure OpenAI by default) for deeper analysis.
 
 **Presentation layer:** A multi-page Streamlit dashboard provides a Hybrid RAG chat interface ("Chat-to-Chart") and a risk monitoring view ("Watchdog Map") with color-coded anomaly tables and Plotly visualizations.
 
@@ -110,11 +110,11 @@ The Diavgeia API returns decisions with structured metadata. We extract:
 
 > **Known limitation:** In practice, most Diavgeia decisions (especially Δ.1 contracts) are uploaded as signed PDF attachments only. The `documentText` field is empty for these decisions, so `--fetch-text` returns no additional text. The `subject` field remains the primary source of description content. Extracting text from the PDF attachments (`documentUrl`) would require downloading and OCR-ing each file, which is outside the scope of this project.
 
-**Organization ID resolution:** The API returns `organizationId` as a numeric string (e.g., `"6114"`), not a human-readable name. We maintain a static mapping (`ORG_ID_TO_LABEL`) from organization UIDs to Greek labels, derived from the `/organizations/{uid}` endpoint.
+**Organization ID resolution:** The API returns `organizationId` as a numeric string (e.g., `"6114"`), not a human-readable name. We maintain a static mapping (`ORG_ID_TO_LABEL` in `app/data_ingestion/scraper.py`, shared by every entry point) from organization UIDs to Greek labels, derived from the `/organizations/{uid}` endpoint.
 
 ### Pagination & Rate Limiting
 
-The Diavgeia API enforces a **180-day window** on `issueDate` queries and caps page sizes at 500 results (1000 for authenticated users). Our fetcher (`scripts/fetch_diavgeia.py`) paginates through results with 0.5s delays between requests to avoid rate limiting, and deduplicates by ADA before storage (the API occasionally returns the same decision across page boundaries).
+The Diavgeia API enforces a **180-day window** on `issueDate` queries and caps page sizes at 500 results (1000 for authenticated users). Our fetcher (`scripts/fetch_diavgeia.py`) paginates through results with 0.3s delays between requests to avoid rate limiting, and deduplicates by ADA before storage (the API occasionally returns the same decision across page boundaries).
 
 ---
 
@@ -123,7 +123,7 @@ The Diavgeia API enforces a **180-day window** on `issueDate` queries and caps p
 ### Stage 1: Data Fetching (`app/data_ingestion/scraper.py`, `scripts/fetch_diavgeia.py`)
 
 Contracts enter the system in one of three ways:
-- **n8n workflow** — An automated flow queries Diavgeia's advanced search API, then POSTs each contract to the FastAPI `/api/ingest` endpoint.
+- **n8n workflow** — An automated flow queries Diavgeia's advanced search API, then POSTs each contract (with its `organization_id`) to the FastAPI `/api/ingest` endpoint. Contracts already in ChromaDB are skipped, so polling does not pay for repeated audits.
 - **Standalone script** — `scripts/fetch_diavgeia.py` replicates the n8n logic in pure Python, useful for bulk ingestion without n8n. Supports `--from-cache` to skip re-fetching and re-auditing.
 - **Mock data** — `scripts/ingest.py` loads 10 pre-built contracts from `data/sample_contracts.json` for offline dummy testing.
 
@@ -131,27 +131,31 @@ Each contract is normalized into a standard dict with: `id`, `contractor`, `budg
 
 ### Stage 2: Rule-Based Anomaly Detection (`app/watchdog/rules.py`)
 
-The rule engine computes average budgets per procurement category, then flags any contract whose budget exceeds **3x the category average** AND is above **EUR 10,000** (to filter out noise from small purchases).
+The rule engine flags any contract whose budget exceeds **3x the average of the other contracts in its category** AND is above **EUR 10,000** (to filter out noise from small purchases). The contract itself is left out of the average, so a large outlier cannot hide by inflating its own benchmark.
 
-Flagged contracts receive `risk_level: "Medium"` and a descriptive `risk_summary` explaining why they were flagged. In our dataset of ~3.500 real Diavgeia decisions, the rule engine flags approximately **1.6%** of contracts for AI review — a realistic anomaly rate.
+Categories come from keyword rules in `app/data_ingestion/scraper.py` (`_infer_category`). Matching ignores case and Greek accents (Diavgeia subjects are often ALL CAPS) and only matches at the start of a word, so `αγορ` (purchase) does not match `κατηγορία` and `αγών` (games) does not match `διαγωνισμός` (tender).
 
-**Small batch handling:** When contracts arrive one at a time (via n8n webhooks), computing a meaningful average is impossible. The system falls back to hardcoded `BASELINE_AVERAGES` derived from historical procurement data when the batch size is less than 5.
+Flagged contracts receive `risk_level: "Medium"` and a descriptive `risk_summary` explaining why they were flagged. On the 3,284 cached Diavgeia decisions, the rule engine flags **144 (4.4%)** of contracts for AI review.
+
+**Small batch handling:** When a contract has fewer than 4 other contracts of its category in the same batch (always the case for single contracts arriving via n8n webhooks), there is no meaningful peer average. It is then compared with `BASELINE_AVERAGES`, the mean budget per category over the cached dataset. `POST /api/ingest/batch` evaluates its contracts together, so categories with enough contracts in a batch use their peers.
 
 ### Stage 3: AI Auditing (`app/watchdog/agent.py`)
 
-Contracts flagged as "Medium" risk are escalated to GPT-5.1 for deeper analysis. The agent:
+Contracts flagged as "Medium" risk are escalated to the LLM for deeper analysis. The agent:
 
-1. Receives a few-shot prompt (`app/prompts/templates.py`) designed to enforce strict JSON output at low temperature (0.1).
+1. Receives a few-shot prompt (`app/prompts/templates.py`) designed to enforce strict JSON output.
 2. Returns a structured risk assessment with `risk_level` (Low/Medium/High) and `risk_summary`.
-3. The response is validated through a Pydantic parser (`app/prompts/parser.py`) that strips markdown artifacts, extracts JSON, and validates the schema. On validation failure, it automatically retries up to 3 times, feeding the error details back to the LLM.
+3. The response is validated through a Pydantic parser (`app/prompts/parser.py`) that strips markdown artifacts, extracts JSON, and validates the schema. On validation failure, it re-asks the LLM up to 2 more times (3 attempts in total), feeding the error details back.
 
-**LLM Provider:** The system supports OpenAI (primary, for GPT-5.1) and OpenRouter (fallback, for free models). Set `LLM_PROVIDER=openai` or `openrouter` in `.env`.
+**LLM Provider:** `LLM_PROVIDER` selects `azure` (default), `openai` or `openrouter`. Azure OpenAI needs `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_DEPLOYMENT`; requests go to `{endpoint}/openai/deployments/{deployment}/chat/completions?api-version={AZURE_OPENAI_API_VERSION}`. GPT-5.x deployments accept only the default temperature, so none is sent to Azure (OpenAI and OpenRouter get `LLM_TEMPERATURE`, default 0.1). If the chosen provider is not fully configured, OpenRouter is used when it has a key.
 
-**Demo mode:** If no API key is set for either provider, the agent returns simulated "High risk" responses so the dashboard can be demonstrated without API costs.
+**Demo mode:** If no provider has credentials, the watchdog stores simulated "High risk" audits and the chat shows the retrieved contracts instead of an LLM answer, so the dashboard can be demonstrated without API costs. Do not ingest real data in demo mode: the simulated audits are stored like real ones.
 
 ### Stage 4: Vector Storage (`app/data_ingestion/embeddings.py`)
 
-Each contract's text is embedded using the `all-MiniLM-L6-v2` sentence-transformer model and stored (via upsert) in a ChromaDB collection alongside all metadata fields including `risk_level` and `risk_summary`.
+Each contract's text is embedded using the multilingual `paraphrase-multilingual-MiniLM-L12-v2` sentence-transformer model and stored (via upsert) in a ChromaDB collection alongside all metadata fields including `risk_level` and `risk_summary`.
+
+The collection records which model produced its vectors. If `EMBEDDING_MODEL` changes, the app refuses to start against the old vectors (they would have the same 384 dimensions but a different meaning) and tells you to wipe and re-ingest.
 
 **Deduplication & batching:** The Diavgeia API may return the same contract (ADA) across paginated requests. The ingestion layer automatically deduplicates contracts by ID before embedding. Large datasets are upserted in batches of 500 to stay within ChromaDB's request limits.
 
@@ -167,62 +171,62 @@ This enables:
 The Chat-to-Chart interface implements a **Hybrid RAG** (Retrieval-Augmented Generation) pipeline specifically designed for semi-structured procurement data. The pipeline has 5 stages:
 
 ```
-User Query: "Which Thessaloniki contracts have the highest risk?"
+User Query: "Which Defence contracts are high risk?"
          |
          v
-  [1. Query Analyzer]   → Extracts: organization="Thessaloniki", risk_level="High"
-         |                          semantic_query="contracts highest risk"
+  [1. Query Analyzer]   → Extracts: organization="Υπουργείο Εθνικής Άμυνας", risk_level="High"
+         |                          semantic_query = the full question
          v
   [2. Hybrid Retriever]  → ChromaDB where_filter={organization, risk_level}
-         |                  + semantic search on remaining text (20 candidates)
+         |                  + semantic search (50 candidates)
          v
   [3. Re-ranker]          → Scores by: similarity + budget relevance + risk relevance
-         |                  → Returns top 10
+         |                  → Returns top 15
          v
   [4. Context Formatter]  → Structured markdown table (token-efficient)
          |
          v
-  [5. GPT-5.1 Generator]  → Answers with citations to specific contract IDs
+  [5. LLM Generator]      → Answers with citations to specific contract IDs
          |
          v
-  [Response + Plotly Chart]
+  [Response]
 ```
 
 ### 1. Query Analyzer (`app/rag/query_analyzer.py`)
 
-Extracts structured filters from natural language without any LLM calls (zero latency, zero cost). Detects:
-- **Ministries** — English and Greek keywords (e.g., "finance" → Υπουργείο Οικονομικών, "εσωτερικ" → Υπουργείο Εσωτερικών)
-- **Risk levels** — Keywords like "risky", "suspicious", "flagged" → High; "moderate" → Medium
-- **Budget ranges** — Patterns like "over 100k", "between 50k and 200k", "under €1 million"
+Extracts structured filters from natural language without any LLM calls (zero latency, zero cost). Matching ignores case and Greek accents. Detects:
+- **Ministries** — English and Greek keywords at the start of a word (e.g., "finance" → Υπουργείο Οικονομικών, "εσωτερικ" → Υπουργείο Εσωτερικών)
+- **Risk levels** — "υψηλού κινδύνου", "suspicious", "flagged" → High; "μεσαίου κινδύνου", "moderate" → Medium; "χαμηλό ρίσκο", "low risk" → Low; a risk question with no level ("παρουσιάζουν κίνδυνο") → High or Medium
+- **Budget ranges** — English patterns like "over 100k", "between 50k and 200k", "under €1 million"; numbers may be written the Greek way (`1.250.000`) or the English way (`1,250,000`)
 
 ### 2. Hybrid Retriever (`embeddings.py → hybrid_search()`)
 
 Combines ChromaDB metadata `where` filters with semantic search. For example, "decisions from the Ministry of Interior over €100K" becomes:
-- `where`: `{"$and": [{"organization": {"$contains": "Εσωτερικών"}}, {"budget": {"$gte": 100000}}]}`
-- Plus semantic search on the remaining query text
+- `where`: `{"$and": [{"organization": {"$eq": "Υπουργείο Εσωτερικών"}}, {"budget": {"$gte": 100000}}]}`
+- Plus semantic search on the query text
 
-Falls back to pure semantic search if filters return no results.
+If all filters together match nothing, each filter is tried on its own and the results merged; if that also fails, it falls back to pure semantic search.
 
 ### 3. Re-ranker (`embeddings.py → rerank_results()`)
 
-After retrieving 20 candidates, scores each by combining:
+After retrieving 50 candidates, scores each by combining:
 - **Semantic similarity** — Inverse of ChromaDB L2 distance
 - **Budget boost** — If the query mentions money/cost, high-budget contracts get a relevance boost
 - **Risk boost** — If the query mentions fraud/risk, high-risk contracts get boosted
 
-Returns the top 10 after re-ranking.
+Returns the top 15 after re-ranking.
 
 ### 4. Context Formatter (`templates.py → format_contracts_as_context()`)
 
 Formats retrieved contracts as a structured markdown table:
 ```
-| ID | Contractor | Budget | Risk | Ministry | Description |
+| ID | Contractor | Budget | Risk | Risk reason | Ministry | Date | Description |
 ```
 This is ~40% more token-efficient than raw text dumps and improves LLM comprehension of tabular data.
 
-### 5. GPT-5.1 Generator
+### 5. LLM Generator
 
-The RAG system prompt instructs GPT-5.1 to:
+The RAG system prompt instructs the LLM to:
 - Answer ONLY based on the provided context (no hallucination)
 - Reference specific contract IDs in claims (verifiable)
 - Format budgets with Euro signs and thousand separators
@@ -233,11 +237,10 @@ The RAG system prompt instructs GPT-5.1 to:
 ### Dashboard Pages
 
 **Home.py — Chat-to-Chart (Hybrid RAG Interface):**
-1. User types a natural language question (e.g., "Πόσα ξοδεύει ο Δήμος Θεσσαλονίκης;" or "Which contracts have the highest risk?").
+1. User types a natural language question (e.g., "Ποιες συμβάσεις του Υπουργείου Οικονομικών έχουν υψηλό κίνδυνο;" or "Which contracts have the highest risk?").
 2. Query Analyzer extracts structured filters + semantic query.
 3. Hybrid search retrieves and re-ranks the most relevant contracts.
-4. GPT-5.1 generates a grounded, citation-backed answer.
-5. A Plotly pie chart is dynamically rendered showing spending by organization.
+4. The LLM generates a grounded, citation-backed answer (in demo mode, the retrieved contracts are shown instead).
 
 **Watchdog_Map.py — Risk Monitoring Dashboard:**
 - Displays KPI cards: total decisions monitored, High risk flags, Medium risk flags.
@@ -249,9 +252,9 @@ The RAG system prompt instructs GPT-5.1 to:
 
 ## Prerequisites
 
-1. **Docker Desktop** — Required only for running ChromaDB.
-2. **Python 3.10+** (64-bit) — Tested with Python 3.12.
-3. **An OpenAI API key** (recommended) — For GPT-5.1 auditing and chat. Alternatively, an OpenRouter key for free models.
+1. **Docker Desktop** — Required for ChromaDB (and for running the whole app in containers).
+2. **Python 3.10–3.12** (64-bit) — The Docker image uses Python 3.10. Newer versions (3.13, 3.14) have no pre-built packages for the pinned dependencies, so `pip install` tries to compile them and fails.
+3. **An Azure OpenAI deployment** (recommended) — Endpoint, API key and deployment name of a GPT-5.x chat model. Alternatively an OpenAI key, or an OpenRouter key for free models.
 
 ---
 
@@ -260,17 +263,22 @@ The RAG system prompt instructs GPT-5.1 to:
 ### 1. Clone and enter the project
 
 ```powershell
-cd "NetCompany Hackathon 2026"
+git clone https://github.com/apkexe/CitizenGov
+cd CitizenGov
 ```
 
 ### 2. Create and activate a virtual environment
 
 ```powershell
-# Create (first time only)
+# Windows — create (first time only), then activate (every time)
 py -3.12-64 -m venv myvenv
-
-# Activate (every time)
 .\myvenv\Scripts\Activate.ps1
+```
+
+```bash
+# macOS / Linux — uv downloads Python 3.10 if it is missing
+uv venv --seed -p 3.10 .venv
+source .venv/bin/activate
 ```
 
 ### 3. Install dependencies
@@ -290,39 +298,46 @@ copy .env.example .env
 Then edit `.env`:
 
 ```env
-# === LLM Provider ===
-LLM_PROVIDER=openai
-
-# === OpenAI (primary — recommended) ===
-OPENAI_API_KEY=sk-your-openai-key-here
-OPENAI_MODEL=gpt-5.1
-
-# === OpenRouter (free fallback) ===
-# OPENROUTER_API_KEY=sk-or-your-key-here
-# LLM_MODEL=openai/gpt-oss-120b:free
-
-# ChromaDB
-CHROMA_HOST=localhost
-CHROMA_PORT=8000
+LLM_PROVIDER=azure
+AZURE_OPENAI_ENDPOINT=https://<your-resource>.openai.azure.com
+AZURE_OPENAI_API_KEY=<your key>
+AZURE_OPENAI_DEPLOYMENT=<your deployment name>
+AZURE_OPENAI_API_VERSION=2025-04-01-preview
 ```
 
 | Variable | Description | Default |
 |---|---|---|
-| `LLM_PROVIDER` | `"openai"` (recommended) or `"openrouter"` (free fallback). | `openai` |
-| `OPENAI_API_KEY` | Your OpenAI API key (for GPT-5.1). | `""` |
-| `OPENAI_MODEL` | OpenAI model name. | `gpt-5.1` |
-| `OPENROUTER_API_KEY` | OpenRouter API key (free models as fallback). | `""` |
-| `LLM_MODEL` | OpenRouter model identifier. | `openai/gpt-oss-120b:free` |
-| `CHROMA_HOST` | ChromaDB hostname. Use `localhost` for local dev, `chromadb` in Docker. | `localhost` |
+| `LLM_PROVIDER` | `azure`, `openai` or `openrouter`. | `azure` |
+| `AZURE_OPENAI_ENDPOINT` | Your Azure OpenAI resource endpoint. | `""` |
+| `AZURE_OPENAI_API_KEY` | Your Azure OpenAI key. | `""` |
+| `AZURE_OPENAI_DEPLOYMENT` | The deployment name you chose in Azure (not the model name). | `""` |
+| `AZURE_OPENAI_API_VERSION` | Azure OpenAI API version. | `2025-04-01-preview` |
+| `OPENAI_API_KEY` / `OPENAI_MODEL` | OpenAI, when `LLM_PROVIDER=openai`. | `""` / `gpt-5.1` |
+| `OPENROUTER_API_KEY` / `LLM_MODEL` | OpenRouter, used when the chosen provider is not configured. | `""` / `openai/gpt-oss-120b:free` |
+| `CHROMA_HOST` | ChromaDB hostname. `localhost` for local runs; docker-compose sets `chromadb` for the app container. | `localhost` |
 | `CHROMA_PORT` | ChromaDB port. | `8000` |
-| `EMBEDDING_MODEL` | Sentence-transformer model for embeddings. | `all-MiniLM-L6-v2` |
+| `CHROMA_COLLECTION` | ChromaDB collection name. | `procurement_contracts` |
+| `EMBEDDING_MODEL` | Sentence-transformer model for embeddings. Changing it requires wiping ChromaDB. | `paraphrase-multilingual-MiniLM-L12-v2` |
 | `ANOMALY_MULTIPLIER` | Budget anomaly threshold multiplier (e.g., 3.0 = 300%). | `3.0` |
+| `LLM_TIMEOUT` | Seconds to wait for an LLM response. | `120` |
+
+### Where the embeddings are stored
+
+ChromaDB runs as the `chromadb` service in `docker-compose.yml` (image `chromadb/chroma:0.5.5`). The embeddings and metadata live in the Docker named volume `chroma_data` (shown by `docker volume ls` as `citizengov_chroma_data`), mounted at `/chroma/chroma` in the container. Nothing is written to the repository. The volume survives restarts and `docker-compose down`; only `docker-compose down -v` deletes it.
 
 ---
 
 ## Running the Application
 
-You need three things running simultaneously: ChromaDB, the FastAPI backend, and the Streamlit dashboard. Each runs in its own terminal.
+**With Docker (everything in containers):**
+
+```powershell
+docker-compose up --build
+```
+
+On first start the app loads the 3,284 cached contracts into ChromaDB, then serves the dashboard on `http://localhost:8501` and the API on `http://localhost:8001`.
+
+**Without Docker for the app:** you need three things running simultaneously: ChromaDB, the FastAPI backend, and the Streamlit dashboard. Each runs in its own terminal.
 
 ### Terminal 1: Start ChromaDB (Docker)
 
@@ -354,7 +369,7 @@ python -m streamlit run app/dashboard/Home.py
 
 The dashboard opens at `http://localhost:8501`. Use the sidebar to navigate between the Chat-to-Chart home page and the Watchdog Map.
 
-> **Note:** The first time Streamlit loads, it downloads and initializes the sentence-transformer embedding model (~90 MB). This causes an expected delay of some minutes.
+> **Note:** The first time the embedding model is used it is downloaded (~470 MB). This causes an expected delay of some minutes.
 
 ---
 
@@ -373,15 +388,18 @@ python scripts/ingest.py
 Fetches live **Δ.1 (contract) decisions** from the Diavgeia OpenData advanced search API with pagination and runs them through the full pipeline (rules + AI audit + ChromaDB). Only Δ.1 decisions are fetched because they are the only type that includes the contractor's identity.
 
 ```powershell
-# Fetch 14,000 real contracts (2,000 per ministry), audit flagged ones, store in ChromaDB
-python scripts/fetch_diavgeia.py --limit 14000
+# Fetch 14,000 real contracts (2,000 per ministry), audit flagged ones, store in ChromaDB,
+# and save them as the new cache (overwrites scripts/audited_contracts_cache.json)
+python scripts/fetch_diavgeia.py --limit 14000 --save-cache
 
 # Same, but also fetch the full decision text for richer RAG context (~0.2s extra per decision). Since Diavgeia's API is not 100% working, during our tests, there was high probability of no text being returned.
-python scripts/fetch_diavgeia.py --limit 14000 --fetch-text
+python scripts/fetch_diavgeia.py --limit 14000 --fetch-text --save-cache
 
-# Re-ingest from cache (skips re-fetching and re-auditing — instant)
+# Re-ingest from cache (skips re-fetching and re-auditing)
 python scripts/fetch_diavgeia.py --from-cache
 ```
+
+The cache is only written with `--save-cache`, because Docker loads it on first start: a quick test run must not replace it.
 
 Smaller batches for testing:
 
@@ -396,14 +414,31 @@ Or POST them to the running FastAPI backend (same as n8n would):
 python scripts/fetch_diavgeia.py --mode api --limit 50
 ```
 
-**Repair script:** If organization or metadata needs fixing without re-auditing:
+**Repair script:** If organization or metadata needs fixing without re-auditing. It looks up every cached decision on Diavgeia (~15 minutes for 3,284); `--offline` only recomputes categories:
 ```powershell
 python scripts/repair_cache.py --reingest
+python scripts/repair_cache.py --offline
 ```
 
 ### Option C: n8n workflow (automated)
 
-Import `n8n_flow_CitizenGov.json` into an n8n instance. The workflow queries Diavgeia's advanced search API for contracts from specific Greek municipalities and decision types, then POSTs each contract to `http://localhost:8001/api/ingest`.
+n8n is included as an optional service in `docker-compose.yml` (no Node.js needed):
+
+```powershell
+docker-compose --profile n8n up -d
+```
+
+1. Open the editor at `http://localhost:5678` and create the local owner account (first visit only).
+2. Import the workflow: **Workflows → Import from File → `n8n_flow_CitizenGov.json`**, or from a terminal:
+   ```powershell
+   docker cp n8n_flow_CitizenGov.json citizengov_n8n:/tmp/flow.json
+   docker exec citizengov_n8n n8n import:workflow --input=/tmp/flow.json
+   ```
+3. Click **Execute workflow** to run it once.
+
+The workflow queries Diavgeia once per ministry, like `scripts/fetch_diavgeia.py`, and fetches the 8 most recent Δ.1 decisions of each of the 7 ministries (56 per run; change `PER_MINISTRY` in the **Monitored Ministries** node). It then POSTs each one (with its `organization_id`) to the API. A single query across all ministries would be dominated by the Ministry of National Defence, which publishes far more decisions than the others. Contracts already stored are skipped, so re-running it only audits new ones. Its 5-minute **Polling Trigger is disabled** in the file; enable it in the editor and activate the workflow to poll automatically (each new flagged contract costs one LLM audit).
+
+The API address comes from the `CITIZENGOV_API_URL` environment variable, which docker-compose sets to `http://app:8000`. An n8n running outside Docker falls back to `http://localhost:8001`. n8n keeps its workflows and history in the `n8n_data` Docker volume.
 
 ### Wiping the database
 
@@ -427,7 +462,9 @@ The FastAPI backend runs on port **8001** and exposes the following endpoints:
 | `GET` | `/api/health` | Health check. Returns `{"status": "ok"}`. |
 | `GET` | `/api/contracts` | Lists up to 100 contracts stored in ChromaDB. |
 | `POST` | `/api/ingest` | Ingests a single contract (used by n8n). Processes in background. |
-| `POST` | `/api/ingest/batch` | Ingests multiple contracts at once. Processes in background. |
+| `POST` | `/api/ingest/batch` | Ingests multiple contracts at once, evaluated together. Processes in background. |
+
+Contracts whose ADA is already stored are skipped (no repeated LLM audit).
 
 ### POST `/api/ingest` — Request body
 
@@ -435,14 +472,14 @@ The FastAPI backend runs on port **8001** and exposes the following endpoints:
 {
   "ada": "ΨΩΞΗ46ΜΤΛ6-ΝΔ3",
   "subject": "Σύμβαση για την ανάπτυξη πληροφοριακού συστήματος διαχείρισης ηλεκτρονικών εγγράφων",
-  "issue_date": "2026-02-18",
+  "issue_date": 1771372800000,
   "contractor": "INTRASOFT INTERNATIONAL A.E.",
   "budget": 248000.0,
-  "organization": "Υπουργείο Ψηφιακής Διακυβέρνησης"
+  "organization_id": "100054486"
 }
 ```
 
-`contractor`, `budget`, and `organization` are optional (default to `"Unknown"`, `0.0`, and `"Unknown"` respectively).
+`issue_date` may be Diavgeia's millisecond timestamp (number or string) or a date string. `contractor`, `budget`, `organization` and `organization_id` are optional. `organization_id` (Diavgeia's `organizationId`) is mapped to the ministry name; otherwise `organization` is used as given (default `"Unknown"`).
 
 ---
 
@@ -452,13 +489,13 @@ All configuration is centralized in `app/config.py`, which reads from environmen
 
 | Setting | Source | Default | Purpose |
 |---|---|---|---|
-| `LLM_PROVIDER` | `LLM_PROVIDER` env var | `openai` | Which LLM backend to use (`openai` or `openrouter`) |
-| `OPENAI_MODEL` | `OPENAI_MODEL` env var | `gpt-5.1` | OpenAI model for auditing and chat |
-| `DEMO_MODE` | Auto-detected | `True` if no API keys set | Skips LLM calls, returns simulated responses |
+| `LLM_PROVIDER` | `LLM_PROVIDER` env var | `azure` | Which LLM backend to use (`azure`, `openai` or `openrouter`) |
+| `ACTIVE_PROVIDER` | Derived | — | The provider actually called: the chosen one if configured, else OpenRouter if it has a key, else none |
+| `DEMO_MODE` | Derived | `True` if no provider is configured | Skips LLM calls, returns simulated responses |
 | `ANOMALY_MULTIPLIER` | `ANOMALY_MULTIPLIER` env var | `3.0` | How many times above average triggers a flag |
 | `CHROMA_COLLECTION` | `CHROMA_COLLECTION` env var | `procurement_contracts` | ChromaDB collection name |
-| `LLM_TEMPERATURE` | `LLM_TEMPERATURE` env var | `0.1` | Low temp for deterministic JSON output |
-| `LLM_MAX_TOKENS` | `LLM_MAX_TOKENS` env var | `1024` | Max tokens per LLM response |
+| `LLM_TEMPERATURE` | `LLM_TEMPERATURE` env var | `0.1` | Low temp for deterministic JSON output (not sent to Azure) |
+| `LLM_TIMEOUT` | `LLM_TIMEOUT` env var | `120` | Seconds to wait for an LLM response |
 
 ---
 
@@ -470,8 +507,8 @@ The `eval/` directory contains an automated evaluation framework that measures t
 
 | File | Description |
 |---|---|
-| `eval/questions.csv` | 15 evaluation questions (Greek) with expected answers — covering both quantitative queries (specific contract lookups, risk counts per ministry) and qualitative queries (transparency recommendations, risk pattern analysis) |
-| `eval/evaluate_rag.py` | Evaluation script that runs each question through the full RAG pipeline, then uses GPT-5.1 as an impartial judge to score the answer (1–5) against the reference |
+| `eval/questions.csv` | 15 evaluation questions (Greek) with expected answers — covering both quantitative queries (specific contract lookups, risk counts per ministry) and qualitative queries (transparency recommendations, risk pattern analysis). The factual answers are taken from `scripts/audited_contracts_cache.json`. |
+| `eval/evaluate_rag.py` | Evaluation script that runs each question through the full RAG pipeline, then uses the configured LLM as an impartial judge to score the answer (1–5) against the reference. Refuses to run in demo mode. |
 | `eval/results.csv` | Output: actual RAG answers, scores, and per-question reasoning |
 
 ### Running the evaluation
@@ -480,18 +517,31 @@ The `eval/` directory contains an automated evaluation framework that measures t
 python eval/evaluate_rag.py
 ```
 
-### Results (3,284 contracts dataset)
+### Results (3,284 contracts, Azure OpenAI, 2026-12-09)
 
 | Metric | Value |
 |---|---|
-| **Average Score** | **3.67 / 5** |
-| Score 5 (Perfect) | 6 questions |
-| Score 4 (Good) | 3 questions |
-| Score 3 (Acceptable) | 3 questions |
+| **Average Score** | **4.33 / 5** |
+| Score 5 (Perfect) | 8 questions |
+| Score 4 (Good) | 5 questions |
+| Score 3 (Acceptable) | 1 question |
 | Score 2 (Poor) | 1 question |
-| Score 1 (Fail) | 2 questions |
+| Score 1 (Fail) | 0 questions |
 
-Filtered queries (e.g., "high-risk contracts of Ministry X") consistently score 4–5. Weaker scores come from questions requiring aggregation across the full dataset — the RAG window retrieves 50 contracts and re-ranks to 15, so questions about totals or frequencies across all 3,284 contracts may receive incomplete answers.
+The reference answers in `eval/questions.csv` are taken from the shipped dataset; an earlier score of 3.67/5 was measured against references from a different data snapshot. The two weakest answers: a ministry with no High-risk contracts (the model wrongly said it had no contracts at all), and a contract whose description is too generic for semantic search to find.
+
+Note that questions requiring aggregation across the full dataset (totals, counts across all 3,284 contracts) are hard for this design: the RAG window retrieves 50 contracts and re-ranks to 15.
+
+---
+
+## Testing
+
+```powershell
+pip install -r requirements-dev.txt
+pytest
+```
+
+The unit tests cover the query analyzer, categorization, rule baselines, date formatting, the Azure request format, provider selection and the API payload handling. They need no ChromaDB and no LLM.
 
 ---
 
@@ -499,7 +549,7 @@ Filtered queries (e.g., "high-risk contracts of Ministry X") consistently score 
 
 ### Why Hybrid RAG over naive semantic search?
 
-Our data is **semi-structured**: each contract has structured fields (budget, organization, category, risk level) alongside unstructured text (description). Pure semantic search fails on queries like "show me IT contracts over €100K in Thessaloniki" because embeddings don't reliably encode numbers, categories, or entity names. Hybrid retrieval — combining ChromaDB metadata `where` filters with semantic search — handles both structured and unstructured queries in a single pass. See `thought.md` for a detailed comparison of RAG approaches.
+Our data is **semi-structured**: each contract has structured fields (budget, organization, category, risk level) alongside unstructured text (description). Pure semantic search fails on queries like "show me Ministry of Interior contracts over €100K" because embeddings don't reliably encode numbers, categories, or entity names. Hybrid retrieval — combining ChromaDB metadata `where` filters with semantic search — handles both structured and unstructured queries in a single pass.
 
 ### Why ChromaDB as a vector database?
 
@@ -507,12 +557,12 @@ ChromaDB provides a lightweight, self-hosted vector store that runs in a single 
 
 ### Why a keyword-based query analyzer instead of an LLM?
 
-The query analyzer uses regex/keyword matching instead of an LLM call. This adds zero latency and zero cost to every chat query. For the structured filters we need (organization names, category keywords, budget patterns, risk keywords), keyword matching is deterministic and sufficient. Using an LLM to parse queries would add ~1 second latency and ~$0.003 per query for no meaningful accuracy gain on these well-defined patterns.
+The query analyzer uses regex/keyword matching instead of an LLM call. This adds zero latency and zero cost to every chat query. For the structured filters we need (organization names, budget patterns, risk keywords), keyword matching is deterministic and sufficient. Using an LLM to parse queries would add ~1 second latency and ~$0.003 per query for no meaningful accuracy gain on these well-defined patterns.
 
 ### Why re-ranking after retrieval?
 
 ChromaDB's L2 distance only measures semantic similarity. But when a user asks about "expensive risky contracts," the most relevant result isn't necessarily the most semantically similar — it's the one that's both semantically relevant AND has high budget AND high risk. Re-ranking with domain-specific boosts (budget relevance, risk relevance) produces better results than pure semantic ranking.
 
-### Why sentence-transformers (`all-MiniLM-L6-v2`)?
+### Why sentence-transformers (`paraphrase-multilingual-MiniLM-L12-v2`)?
 
-This model offers an excellent balance of embedding quality and speed. It runs locally (no API calls needed), generates 384-dimensional vectors, and handles both English and Greek text reasonably well. For a hackathon context, it eliminates external embedding API dependencies and associated latency.
+The data and most questions are Greek. The English-only `all-MiniLM-L6-v2` used earlier splits Greek words into single letters, so its vectors carry little meaning: on five Greek queries over the cached contracts ("καύσιμα για οχήματα", "καθαριότητα γραφείων", ...), 2 of its 50 top-10 results were relevant, against 45 of 50 for the multilingual model. The multilingual model runs locally (no API calls), still produces 384-dimensional vectors, and is fast enough on CPU (the 3,284 contracts embed in under a minute).
