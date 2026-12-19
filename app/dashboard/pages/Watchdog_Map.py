@@ -2,63 +2,15 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 
+from app.dashboard.theme import apply_theme
 from app.data_ingestion.embeddings import VectorStore
 from app.prompts.templates import format_date
 
+TABLE_ROWS = 1_000
+
 st.set_page_config(page_title="Χάρτης Ελέγχου | CitizenGov", page_icon="🏛️", layout="wide")
 
-# --- Gov.gr-inspired theme ---
-st.markdown("""
-<style>
-    :root {
-        --gov-blue: #046EC5;
-        --gov-green: #00703c;
-        --gov-light-gray: #f4f4f4;
-        --gov-border: #cccccc;
-        --gov-dark: #1d1d1b;
-    }
-    .stApp { background-color: #f4f4f4; }
-
-    .gov-header {
-        background-color: #046EC5;
-        color: white;
-        padding: 1.5rem 2rem;
-        border-radius: 0 0 8px 8px;
-        margin: -1rem -1rem 1.5rem -1rem;
-    }
-    .gov-header h1 { color: white !important; font-size: 1.8rem; margin: 0; font-weight: 600; }
-    .gov-header p { color: rgba(255,255,255,0.85); font-size: 1rem; margin: 0.3rem 0 0 0; }
-
-    /* KPI cards */
-    [data-testid="stMetric"] {
-        background-color: white;
-        border: 1px solid #cccccc;
-        border-radius: 6px;
-        padding: 1rem;
-    }
-    [data-testid="stMetricLabel"] { color: #1d1d1b !important; font-weight: 600; }
-
-    /* Sidebar */
-    section[data-testid="stSidebar"] { background-color: #1d1d1b; }
-    section[data-testid="stSidebar"] .stMarkdown,
-    section[data-testid="stSidebar"] p,
-    section[data-testid="stSidebar"] li,
-    section[data-testid="stSidebar"] h3,
-    section[data-testid="stSidebar"] span { color: white !important; }
-
-    a { color: #046EC5; }
-    a:hover { color: #00703c; }
-    #MainMenu {visibility: hidden;}
-    footer {visibility: hidden;}
-</style>
-""", unsafe_allow_html=True)
-
-st.markdown("""
-<div class="gov-header">
-    <h1>Χάρτης Ελέγχου</h1>
-    <p>Αυτόνομο σύστημα ελέγχου με ΤΝ &mdash; εντοπισμός πιθανής απάτης και σπατάλης σε 7 Ελληνικά Υπουργεία</p>
-</div>
-""", unsafe_allow_html=True)
+apply_theme("Χάρτης Ελέγχου", "Αυτόνομο σύστημα ελέγχου με ΤΝ &mdash; εντοπισμός πιθανής απάτης και σπατάλης σε 7 Ελληνικά Υπουργεία")
 
 
 @st.cache_data(ttl=600)
@@ -74,7 +26,6 @@ df = load_all_data()
 if df.empty:
     st.warning("Δεν βρέθηκαν δεδομένα στη βάση. Εκτελέστε πρώτα το ingestion script.")
 else:
-    # KPI Cards
     col1, col2, col3 = st.columns(3)
 
     high_count = len(df[df['risk_level'] == 'High']) if 'risk_level' in df.columns else 0
@@ -84,11 +35,9 @@ else:
     col2.metric("Υψηλού Κινδύνου", high_count)
     col3.metric("Μεσαίου Κινδύνου", med_count)
 
-    # --- Filters ---
     st.markdown("---")
     filter_col1, filter_col2 = st.columns(2)
 
-    # Greek labels for risk levels
     RISK_LABEL = {"Υψηλός": "High", "Μεσαίος": "Medium", "Χαμηλός": "Low"}
     RISK_LABEL_REV = {v: k for k, v in RISK_LABEL.items()}
 
@@ -107,7 +56,6 @@ else:
             default=ministry_options,
         )
 
-    # Apply filters
     filtered_df = df.copy()
     if risk_filter:
         filtered_df = filtered_df[filtered_df['risk_level'].isin(risk_filter)]
@@ -116,8 +64,7 @@ else:
 
     st.markdown(f"### Αποτελέσματα Ελέγχου ({len(filtered_df):,} αποφάσεις)")
 
-    # Ensure columns exist
-    expected_cols = ['id', 'contractor', 'budget', 'organization', 'risk_level', 'risk_summary', 'date']
+    expected_cols = ['id', 'contractor', 'budget', 'amount_warning', 'organization', 'risk_level', 'risk_flags', 'risk_summary', 'date']
     for col in expected_cols:
         if col not in filtered_df.columns:
             if col == 'risk_level':
@@ -125,13 +72,20 @@ else:
             else:
                 filtered_df[col] = ''
 
-    display_df = filtered_df[['contractor', 'budget', 'organization', 'risk_level', 'risk_summary', 'date']].copy()
+    # Streamlit cannot style tens of thousands of rows: show the riskiest
+    shown = filtered_df.assign(score=pd.to_numeric(filtered_df.get('risk_score', 0), errors='coerce').fillna(0))
+    shown = shown.sort_values(['score', 'budget'], ascending=False).head(TABLE_ROWS)
+    if len(filtered_df) > TABLE_ROWS:
+        st.caption(f"Εμφανίζονται οι {TABLE_ROWS:,} αποφάσεις με τα περισσότερα σήματα κινδύνου από τις {len(filtered_df):,}.")
+    display_df = shown[['contractor', 'budget', 'amount_warning', 'organization', 'risk_level', 'risk_flags', 'risk_summary', 'date']].copy()
     display_df['risk_level'] = display_df['risk_level'].map(RISK_LABEL_REV).fillna(display_df['risk_level'])
     display_df = display_df.rename(columns={
         'contractor': 'Ανάδοχος',
         'budget': 'Προϋπολογισμός',
+        'amount_warning': 'Έλεγχος ποσού',
         'organization': 'Υπουργείο',
         'risk_level': 'Κίνδυνος',
+        'risk_flags': 'Σήματα',
         'risk_summary': 'Αιτιολόγηση',
         'date': 'Ημερομηνία',
     })
@@ -153,14 +107,12 @@ else:
         height=400,
     )
 
-    # Charts
     if high_count > 0 or med_count > 0:
         st.markdown("---")
         chart_col1, chart_col2 = st.columns(2)
 
         gov_colors = {'Υψηλός': '#c83232', 'Μεσαίος': '#c89600', 'Χαμηλός': '#00703c'}
 
-        # Translate risk levels for charts
         chart_df = df.copy()
         chart_df['risk_gr'] = chart_df['risk_level'].map(RISK_LABEL_REV).fillna(chart_df['risk_level'])
 
