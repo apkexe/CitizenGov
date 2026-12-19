@@ -1,7 +1,4 @@
-"""
-Module C, Task 2: Fallback Parser
-Uses Pydantic to ensure LLM JSON outputs are perfectly structured. Triggers automatic retries on failure.
-"""
+"""Validate the auditor's JSON reply, asking the LLM to correct an invalid one."""
 import json
 import logging
 from typing import Optional, Literal
@@ -18,17 +15,12 @@ class RiskAssessment(BaseModel):
     risk_summary: str = Field(..., description="A brief, 1-2 sentence explanation of the risk level")
 
 def parse_llm_response(response_text: str, max_retries: int = 3, original_prompt: str = "") -> Optional[RiskAssessment]:
-    """
-    Attempts to parse exactly one JSON object from the LLM response.
-    If it fails Pydantic validation, it asks the LLM to fix it.
-    max_retries counts attempts including the first: 3 means up to 2 corrective re-calls.
-    """
+    """The first JSON object in the reply, validated; max_retries counts the first attempt."""
     current_attempt = 1
     current_text = response_text
 
     while current_attempt <= max_retries:
         try:
-            # Try to strip out any markdown block formatting that low-temp models sometimes add anyway
             clean_text = current_text.strip()
             if clean_text.startswith("```json"):
                 clean_text = clean_text[7:]
@@ -38,16 +30,13 @@ def parse_llm_response(response_text: str, max_retries: int = 3, original_prompt
                 clean_text = clean_text[:-3]
             clean_text = clean_text.strip()
             
-            # Find the first { and last }
             start = clean_text.find('{')
             end = clean_text.rfind('}')
             if start != -1 and end != -1:
                 clean_text = clean_text[start:end+1]
 
-            # Parse to dict
             data = json.loads(clean_text)
             
-            # Validate with Pydantic
             validated_data = RiskAssessment(**data)
             return validated_data
             
@@ -58,7 +47,6 @@ def parse_llm_response(response_text: str, max_retries: int = 3, original_prompt
                 logger.error(f"Failed to parse LLM response after {max_retries} attempts.")
                 return None
             
-            # Module C Constraint: Fallback logic explicitly telling the LLM what went wrong
             retry_prompt = f"""
 {original_prompt}
 

@@ -18,9 +18,8 @@ def test_resolve_provider(provider, ready, expected):
 
 class FakeResponse:
     text = "{}"
-
-    def raise_for_status(self):
-        pass
+    ok = True
+    status_code = 200
 
     def json(self):
         return {"choices": [{"message": {"content": "answer"}}]}
@@ -49,6 +48,33 @@ def test_azure_request(azure):
         {"role": "system", "content": "system"},
         {"role": "user", "content": "user"},
     ]}
+
+
+def failing_then(outcomes):
+    """A requests.post that raises or returns the outcomes in turn."""
+    def post(url, **kw):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+    return post
+
+
+def test_a_dropped_connection_is_retried(azure, monkeypatch):
+    waits = []
+    monkeypatch.setattr(agent.time, "sleep", waits.append)
+    monkeypatch.setattr(agent.requests, "post", failing_then([
+        agent.requests.ConnectionError("Connection reset by peer"), agent.requests.Timeout("read timed out"),
+        FakeResponse()]))
+    assert agent.call_llm("system", "user") == "answer"
+    assert waits == [5, 15]
+
+
+def test_a_connection_that_keeps_dropping_raises(azure, monkeypatch):
+    monkeypatch.setattr(agent.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent.requests, "post", failing_then([agent.requests.ConnectionError("reset")] * 4))
+    with pytest.raises(agent.requests.ConnectionError):
+        agent.call_llm("system", "user")
 
 
 def test_demo_mode_makes_no_request(monkeypatch):

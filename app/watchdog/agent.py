@@ -1,11 +1,9 @@
-"""
-Module B, Task 2 & 3: AI Auditing and Output Mapping
-The Watchdog Agent sends flagged contracts to the configured LLM (Azure OpenAI,
-OpenAI or OpenRouter) and maps the results back onto the contracts.
-"""
+"""LLM client (Azure OpenAI, OpenAI or OpenRouter) and the AI audit of escalated contracts."""
 import json
 import logging
-from typing import List, Dict, Any, Tuple
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from app import config
@@ -23,17 +21,16 @@ DEMO_AUDIT_RESPONSE = """{
 }"""
 
 
-def _build_request(system_prompt: str, user_prompt: str) -> Tuple[str, dict, dict]:
+DROP_RETRY_WAITS = (5, 15, 45)   # seconds before each retry of a dropped connection
+
+
+def _build_request(messages: List[Dict[str, Any]], tools: Optional[List[dict]]) -> Tuple[str, dict, dict]:
     """Return (url, headers, payload) for the active provider."""
-    payload = {
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-    }
+    payload: Dict[str, Any] = {"messages": messages}
+    if tools:
+        payload["tools"] = tools
 
     if config.ACTIVE_PROVIDER == "azure":
-        # Azure routes by deployment name in the URL and authenticates with an api-key header.
         # GPT-5.x deployments accept only the default temperature, so none is sent.
         url = (
             f"{config.AZURE_OPENAI_ENDPOINT.rstrip('/')}/openai/deployments/"
@@ -56,60 +53,65 @@ def _build_request(system_prompt: str, user_prompt: str) -> Tuple[str, dict, dic
     return url, headers, payload
 
 
+def chat_completion(messages: List[Dict[str, Any]], tools: Optional[List[dict]] = None) -> Dict[str, Any]:
+    """One chat completion; the reply message, with `tool_calls` when the model calls tools."""
+    url, headers, payload = _build_request(messages, tools)
+    drops = 0
+    while True:
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=config.LLM_TIMEOUT)
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as e:
+            if drops == len(DROP_RETRY_WAITS):
+                raise
+            logger.warning(f"{config.ACTIVE_PROVIDER} connection dropped ({e}); retrying in {DROP_RETRY_WAITS[drops]}s")
+            time.sleep(DROP_RETRY_WAITS[drops])
+            drops += 1
+            continue
+        if response.status_code != 429:
+            break
+        wait = int(response.headers.get("Retry-After", 10))
+        logger.info(f"{config.ACTIVE_PROVIDER} rate limit reached, retrying in {wait}s")
+        time.sleep(wait)
+    if not response.ok:
+        raise RuntimeError(f"{config.ACTIVE_PROVIDER} returned HTTP {response.status_code}: {response.text}")
+    return response.json()["choices"][0]["message"]
+
+
 def call_llm(system_prompt: str, user_prompt: str) -> str:
-    """Send one chat completion request to the active provider and return the reply text."""
+    """Send one system + user prompt and return the reply text."""
     if config.DEMO_MODE:
         logger.info("DEMO MODE: Simulating LLM response.")
         return DEMO_AUDIT_RESPONSE
-
-    url, headers, payload = _build_request(system_prompt, user_prompt)
-    response = None
-    try:
-        response = requests.post(url, headers=headers, json=payload, timeout=config.LLM_TIMEOUT)
-        response.raise_for_status()
-        return response.json()["choices"][0]["message"]["content"]
-    except Exception as e:
-        logger.error(f"{config.ACTIVE_PROVIDER} API call failed: {e}")
-        if response is not None:
-            logger.error(f"Response details: {response.text}")
-        raise
+    return chat_completion([{"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt}])["content"]
 
 
-def audit_contracts(contracts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Passes flagged contracts (Medium risk) to the AI Agent for full auditing.
-    Updates the contract objects in-place with the final risk assessment.
-    """
-    for c in contracts:
-        # Only audit contracts that the rule engine flagged, to save API costs
-        if c.get("risk_level") != "Medium":
-            continue
+def audit_contract(c: Dict[str, Any]) -> Dict[str, Any]:
+    """Ask the LLM to audit one contract and map its assessment onto the contract."""
+    user_prompt = build_watchdog_prompt(
+        contract_description=c.get("description", ""),
+        budget=float(c.get("budget", 0)),
+        contractor=c.get("contractor", ""),
+        category=c.get("category", ""),
+        company_start_date=c.get("company_start_date", ""),
+        contract_date=c.get("date"),
+        red_flags=c.get("risk_reasons", ""),
+    )
+    assessment = parser.parse_llm_response(call_llm(WATCHDOG_SYSTEM_PROMPT, user_prompt), max_retries=3, original_prompt=user_prompt)
+    if assessment:
+        c["risk_level"] = assessment.risk_level
+        c["risk_summary"] = assessment.risk_summary
+        logger.info(f"AI Audit Complete: Risk Level '{c['risk_level']}' mapped.")
+    else:
+        logger.warning(f"AI audit of {c.get('id')} gave no valid assessment; keeping the risk metrics' result.")
+    return c
 
-        user_prompt = build_watchdog_prompt(
-            contract_description=c.get("description", ""),
-            budget=float(c.get("budget", 0)),
-            contractor=c.get("contractor", ""),
-            category=c.get("category", "")
-        )
 
-        logger.info(f"Auditing contract {c.get('id')} via AI...")
-        try:
-            raw_response = call_llm(WATCHDOG_SYSTEM_PROMPT, user_prompt)
-
-            # Module C: Fallback parser
-            parsed_assessment = parser.parse_llm_response(raw_response, max_retries=3, original_prompt=user_prompt)
-
-            if parsed_assessment:
-                # Module B Task 3: Output Mapping
-                c["risk_level"] = parsed_assessment.risk_level
-                c["risk_summary"] = parsed_assessment.risk_summary
-                logger.info(f"AI Audit Complete: Risk Level '{c['risk_level']}' mapped.")
-            else:
-                logger.warning(f"AI Audit Failed for contract {c.get('id')} – retaining rule-engine defaults.")
-
-        except Exception as e:
-            logger.error(f"Agent failed to audit contract {c.get('id')}: {e}")
-
+def audit_contracts(contracts: List[Dict[str, Any]], workers: int = 8) -> List[Dict[str, Any]]:
+    """Audit the escalated contracts (risk_level "Medium") in place, several at a time."""
+    escalated = [c for c in contracts if c.get("risk_level") == "Medium"]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(audit_contract, escalated))
     return contracts
 
 
@@ -121,7 +123,7 @@ if __name__ == "__main__":
         "description": "High budget allocated for a basic website update; awarded to a company registered only 3 days prior.",
         "budget": 150000,
         "category": "IT Services",
-        "risk_level": "Medium"  # Force audit
+        "risk_level": "Medium"
     }]
     res = audit_contracts(test_contract)
     print(json.dumps(res, indent=2))

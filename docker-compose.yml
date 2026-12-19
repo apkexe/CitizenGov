@@ -38,6 +38,7 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_MODEL=${OPENAI_MODEL:-gpt-5.1}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - GEMI_API_KEY=${GEMI_API_KEY:-}
       - LLM_MODEL=${LLM_MODEL:-}
       - CHROMA_HOST=chromadb
       - CHROMA_PORT=8000

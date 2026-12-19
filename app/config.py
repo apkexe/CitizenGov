@@ -1,7 +1,4 @@
-"""
-CitizenGov – Centralized Configuration
-Reads from environment variables with sensible defaults for demo mode.
-"""
+"""Settings from the environment (.env)."""
 
 import os
 from pathlib import Path
@@ -11,15 +8,13 @@ from dotenv import load_dotenv
 # ── Paths ────────────────────────────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# Load .env file from project root
 load_dotenv(PROJECT_ROOT / ".env")
 DATA_DIR = PROJECT_ROOT / "data"
 SAMPLE_CONTRACTS_PATH = DATA_DIR / "sample_contracts.json"
 
 
 def _env(name: str, default: str = "") -> str:
-    """Read an environment variable, treating an empty value as unset
-    (docker-compose passes `${VAR:-}` through as an empty string)."""
+    """An environment variable; empty counts as unset (docker-compose passes `${VAR:-}` as "")."""
     return os.getenv(name) or default
 
 
@@ -45,7 +40,6 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 LLM_MODEL = _env("LLM_MODEL", "openai/gpt-oss-120b:free")
 
 # ── Embeddings ───────────────────────────────────────────────────────────
-# Multilingual model: the data and the questions are Greek.
 EMBEDDING_MODEL = _env("EMBEDDING_MODEL", "paraphrase-multilingual-MiniLM-L12-v2")
 
 # ── ChromaDB ─────────────────────────────────────────────────────────────
@@ -53,13 +47,16 @@ CHROMA_HOST = _env("CHROMA_HOST", "localhost")
 CHROMA_PORT = int(_env("CHROMA_PORT", "8000"))
 CHROMA_COLLECTION = _env("CHROMA_COLLECTION", "procurement_contracts")
 
+# ── ΓΕΜΗ (Greek business registry) ──────────────────────────────────────
+GEMI_API_KEY = _env("GEMI_API_KEY")
+GEMI_BASE_URL = "https://opendata-api.businessportal.gr/api/opendata/v1"
+
 # ── Watchdog rules ───────────────────────────────────────────────────────
 ANOMALY_MULTIPLIER = float(_env("ANOMALY_MULTIPLIER", "3.0"))  # 300%
 
 
 def resolve_provider(provider: str, azure_ready: bool, openai_ready: bool, openrouter_ready: bool) -> Optional[str]:
-    """Pick the LLM provider to call: the requested one if it is configured,
-    otherwise OpenRouter if it has a key, otherwise None (demo mode)."""
+    """The requested provider if configured, else OpenRouter if it has a key, else None (demo mode)."""
     if provider == "azure" and azure_ready:
         return "azure"
     if provider == "openai" and openai_ready:
