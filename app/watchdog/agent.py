@@ -1,29 +1,18 @@
-"""
-Module B, Task 2 & 3: AI Auditing and Output Mapping
-The Watchdog Agent connects to OpenRouter, processes flagged contracts, and maps results.
-"""
+"""LLM client (Azure OpenAI, OpenAI or OpenRouter) and the AI audit of escalated contracts."""
 import json
 import logging
-from typing import List, Dict, Any
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
 import requests
 
-from app.config import (
-    OPENROUTER_API_KEY, OPENROUTER_BASE_URL, LLM_MODEL, LLM_TEMPERATURE, DEMO_MODE,
-    OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, LLM_PROVIDER,
-    AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_DEPLOYMENT, AZURE_OPENAI_API_VERSION
-)
+from app import config
 from app.prompts.templates import build_watchdog_prompt, WATCHDOG_SYSTEM_PROMPT
-# Note: we import parser functions directly to avoid circular dependency
 import app.prompts.parser as parser
 
 logger = logging.getLogger(__name__)
 
-def call_llm(system_prompt: str, user_prompt: str) -> str:
-    """Wrapper to call the LLM API via OpenRouter."""
-    if DEMO_MODE:
-        logger.info("DEMO MODE: Simulating LLM response.")
-        # We simulate a "perfect" response from the LLM
-        return """{
+DEMO_AUDIT_RESPONSE = """{
   "contractor": "Simulated Contractor",
   "category": "IT Services",
   "budget": 999999,
@@ -31,98 +20,100 @@ def call_llm(system_prompt: str, user_prompt: str) -> str:
   "risk_summary": "Simulated AI Audit: High budget allocated for a basic website update; awarded to a company registered only 3 days prior."
 }"""
 
-    # Determine which provider to use
-    use_azure = LLM_PROVIDER == "azure" and AZURE_OPENAI_API_KEY
-    use_openai = LLM_PROVIDER == "openai" and OPENAI_API_KEY
 
-    if use_azure:
-        # Azure OpenAI uses a different URL format and api-key header
+DROP_RETRY_WAITS = (5, 15, 45)   # seconds before each retry of a dropped connection
+
+
+def _build_request(messages: List[Dict[str, Any]], tools: Optional[List[dict]]) -> Tuple[str, dict, dict]:
+    """Return (url, headers, payload) for the active provider."""
+    payload: Dict[str, Any] = {"messages": messages}
+    if tools:
+        payload["tools"] = tools
+
+    if config.ACTIVE_PROVIDER == "azure":
+        # GPT-5.x deployments accept only the default temperature, so none is sent.
         url = (
-            f"{AZURE_OPENAI_ENDPOINT.rstrip('/')}/openai/deployments/"
-            f"{AZURE_OPENAI_DEPLOYMENT}/chat/completions"
-            f"?api-version={AZURE_OPENAI_API_VERSION}"
+            f"{config.AZURE_OPENAI_ENDPOINT.rstrip('/')}/openai/deployments/"
+            f"{config.AZURE_OPENAI_DEPLOYMENT}/chat/completions"
+            f"?api-version={config.AZURE_OPENAI_API_VERSION}"
         )
-        headers = {
-            "api-key": AZURE_OPENAI_API_KEY,
-            "Content-Type": "application/json"
-        }
-        provider_name = "Azure OpenAI"
-    elif use_openai:
-        url = f"{OPENAI_BASE_URL}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {OPENAI_API_KEY}",
-            "Content-Type": "application/json"
-        }
-        provider_name = "OpenAI"
+        headers = {"api-key": config.AZURE_OPENAI_API_KEY, "Content-Type": "application/json"}
+        return url, headers, payload
+
+    if config.ACTIVE_PROVIDER == "openai":
+        url = f"{config.OPENAI_BASE_URL}/chat/completions"
+        api_key, model = config.OPENAI_API_KEY, config.OPENAI_MODEL
     else:
-        url = f"{OPENROUTER_BASE_URL}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-            "Content-Type": "application/json"
-        }
-        provider_name = "OpenRouter"
+        url = f"{config.OPENROUTER_BASE_URL}/chat/completions"
+        api_key, model = config.OPENROUTER_API_KEY, config.LLM_MODEL
 
-    payload = {
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-    }
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    payload["model"] = model
+    payload["temperature"] = config.LLM_TEMPERATURE
+    return url, headers, payload
 
-    # Azure GPT-5.2 only supports default temperature; others can use custom
-    if not use_azure:
-        payload["model"] = OPENAI_MODEL if use_openai else LLM_MODEL
-        payload["temperature"] = LLM_TEMPERATURE
 
-    response = None
-    try:
-        response = requests.post(url, headers=headers, json=payload, timeout=30)
-        response.raise_for_status()
-        result = response.json()
-        return result["choices"][0]["message"]["content"]
-    except Exception as e:
-        logger.error(f"{provider_name} API call failed: {e}")
-        if response is not None and hasattr(response, "text"):
-            logger.error(f"Response details: {response.text}")
-        raise e
+def chat_completion(messages: List[Dict[str, Any]], tools: Optional[List[dict]] = None) -> Dict[str, Any]:
+    """One chat completion; the reply message, with `tool_calls` when the model calls tools."""
+    url, headers, payload = _build_request(messages, tools)
+    drops = 0
+    while True:
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=config.LLM_TIMEOUT)
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as e:
+            if drops == len(DROP_RETRY_WAITS):
+                raise
+            logger.warning(f"{config.ACTIVE_PROVIDER} connection dropped ({e}); retrying in {DROP_RETRY_WAITS[drops]}s")
+            time.sleep(DROP_RETRY_WAITS[drops])
+            drops += 1
+            continue
+        if response.status_code != 429:
+            break
+        wait = int(response.headers.get("Retry-After", 10))
+        logger.info(f"{config.ACTIVE_PROVIDER} rate limit reached, retrying in {wait}s")
+        time.sleep(wait)
+    if not response.ok:
+        raise RuntimeError(f"{config.ACTIVE_PROVIDER} returned HTTP {response.status_code}: {response.text}")
+    return response.json()["choices"][0]["message"]
 
-def audit_contracts(contracts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Passes flagged contracts (Medium risk) to the AI Agent for full auditing.
-    Updates the contract objects in-place with the final risk assessment.
-    """
-    for c in contracts:
-        # Only audit contracts that the rule engine flagged, to save API costs
-        # Or audit all of them if they contain 'high' in description (just for demo purposes)
-        if c.get("risk_level") == "Medium" or "High budget allocated" in c.get("description", ""):
-            
-            user_prompt = build_watchdog_prompt(
-                contract_description=c.get("description", ""),
-                budget=float(c.get("budget", 0)),
-                contractor=c.get("contractor", ""),
-                category=c.get("category", "")
-            )
-            
-            logger.info(f"Auditing contract {c.get('id')} via AI...")
-            try:
-                # Call LLM
-                raw_response = call_llm(WATCHDOG_SYSTEM_PROMPT, user_prompt)
-                
-                # Module C: Fallback parser
-                parsed_assessment = parser.parse_llm_response(raw_response, max_retries=3, original_prompt=user_prompt)
-                
-                if parsed_assessment:
-                    # Module B Task 3: Output Mapping
-                    c["risk_level"] = parsed_assessment.risk_level
-                    c["risk_summary"] = parsed_assessment.risk_summary
-                    logger.info(f"AI Audit Complete: Risk Level '{c['risk_level']}' mapped.")
-                else:
-                    logger.warning(f"AI Audit Failed for contract {c.get('id')} – retaining rule-engine defaults.")
-                    
-            except Exception as e:
-                logger.error(f"Agent failed to audit contract {c.get('id')}: {e}")
-                
+
+def call_llm(system_prompt: str, user_prompt: str) -> str:
+    """Send one system + user prompt and return the reply text."""
+    if config.DEMO_MODE:
+        logger.info("DEMO MODE: Simulating LLM response.")
+        return DEMO_AUDIT_RESPONSE
+    return chat_completion([{"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt}])["content"]
+
+
+def audit_contract(c: Dict[str, Any]) -> Dict[str, Any]:
+    """Ask the LLM to audit one contract and map its assessment onto the contract."""
+    user_prompt = build_watchdog_prompt(
+        contract_description=c.get("description", ""),
+        budget=float(c.get("budget", 0)),
+        contractor=c.get("contractor", ""),
+        category=c.get("category", ""),
+        company_start_date=c.get("company_start_date", ""),
+        contract_date=c.get("date"),
+        red_flags=c.get("risk_reasons", ""),
+    )
+    assessment = parser.parse_llm_response(call_llm(WATCHDOG_SYSTEM_PROMPT, user_prompt), max_retries=3, original_prompt=user_prompt)
+    if assessment:
+        c["risk_level"] = assessment.risk_level
+        c["risk_summary"] = assessment.risk_summary
+        logger.info(f"AI Audit Complete: Risk Level '{c['risk_level']}' mapped.")
+    else:
+        logger.warning(f"AI audit of {c.get('id')} gave no valid assessment; keeping the risk metrics' result.")
+    return c
+
+
+def audit_contracts(contracts: List[Dict[str, Any]], workers: int = 8) -> List[Dict[str, Any]]:
+    """Audit the escalated contracts (risk_level "Medium") in place, several at a time."""
+    escalated = [c for c in contracts if c.get("risk_level") == "Medium"]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(audit_contract, escalated))
     return contracts
+
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
@@ -132,7 +123,7 @@ if __name__ == "__main__":
         "description": "High budget allocated for a basic website update; awarded to a company registered only 3 days prior.",
         "budget": 150000,
         "category": "IT Services",
-        "risk_level": "Medium" # Force audit
+        "risk_level": "Medium"
     }]
     res = audit_contracts(test_contract)
     print(json.dumps(res, indent=2))

@@ -10,7 +10,7 @@ echo "Waiting for ChromaDB at ${CHROMA_HOST:-chromadb}:${CHROMA_PORT:-8000}..."
 until python -c "
 import urllib.request
 try:
-    urllib.request.urlopen('http://${CHROMA_HOST:-chromadb}:${CHROMA_PORT:-8000}/api/v1/heartbeat')
+    urllib.request.urlopen('http://${CHROMA_HOST:-chromadb}:${CHROMA_PORT:-8000}/api/v2/heartbeat')
     print('ChromaDB is ready.')
 except Exception as e:
     print(f'Not ready: {e}')
@@ -20,18 +20,14 @@ except Exception as e:
     sleep 3
 done
 
-# Check if ChromaDB already has data
+# Check if ChromaDB already has data. VectorStore() also stops startup with a clear
+# message if the stored vectors come from a different EMBEDDING_MODEL.
 NEEDS_INGEST=$(python -c "
-import chromadb
-client = chromadb.HttpClient(host='${CHROMA_HOST:-chromadb}', port=int('${CHROMA_PORT:-8000}'))
-col = client.get_or_create_collection('procurement_contracts')
-count = col.count()
+from app.data_ingestion.embeddings import VectorStore
+count = VectorStore().collection.count()
 print(f'ChromaDB has {count} contracts.')
-if count < 100:
-    print('NEEDS_INGEST')
-else:
-    print('READY')
-" 2>&1)
+print('NEEDS_INGEST' if count < 100 else 'READY')
+" 2>&1) || { echo "$NEEDS_INGEST"; exit 1; }
 
 echo "$NEEDS_INGEST"
 
@@ -50,12 +46,16 @@ echo "============================================"
 echo "  Starting services..."
 echo "============================================"
 
-# Start FastAPI backend in background
+# Start FastAPI backend and Streamlit dashboard
 uvicorn app.api:app --host 0.0.0.0 --port 8000 &
-
-# Start Streamlit dashboard (foreground)
 streamlit run app/dashboard/Home.py \
     --server.port=8501 \
     --server.address=0.0.0.0 \
     --server.headless=true \
-    --browser.gatherUsageStats=false
+    --browser.gatherUsageStats=false &
+
+# If either service exits, stop the container so Docker restarts it
+# (restart: unless-stopped) instead of running on with one service dead.
+wait -n
+echo "A service exited (status $?). Stopping the container."
+exit 1

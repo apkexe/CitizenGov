@@ -1,13 +1,11 @@
 import streamlit as st
 import logging
-from typing import List, Dict
 
 from app.data_ingestion.embeddings import VectorStore
-from app.watchdog.agent import call_llm
-from app.prompts.templates import RAG_SYSTEM_PROMPT, format_contracts_as_context
-from app.rag.query_analyzer import analyze_query
+from app.config import DEMO_MODE
+from app.assistant import chat
+from app.assistant.tools import ContractTools, contracts_frame
 
-# Configure basic logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -17,7 +15,6 @@ st.set_page_config(
     layout="wide"
 )
 
-# --- Gov.gr-inspired theme ---
 st.markdown("""
 <style>
     /* Gov.gr color palette */
@@ -92,7 +89,6 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# Header
 st.markdown("""
 <div class="gov-header">
     <h1>CitizenGov</h1>
@@ -100,83 +96,59 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+HISTORY_TURNS = 6   # earlier messages sent along for follow-ups
+
+
 @st.cache_resource
 def get_vector_store():
     return VectorStore()
 
+
+@st.cache_resource(ttl=600)
+def get_tools():
+    vs = get_vector_store()
+    return ContractTools(contracts_frame(vs.list_contracts()),
+                         semantic_search=lambda query, n: [c["id"] for c in vs.search_contracts(query, n)])
+
+
+def answer(question: str, history: list) -> str:
+    """Exact queries over every contract, chosen by the model; the queries are shown."""
+    text, calls = chat.answer(question, get_tools(), history)
+    if calls:
+        with st.expander(f"Ερωτήματα που εκτελέστηκαν ({len(calls)})"):
+            st.json([{"tool": c["tool"], "arguments": c["arguments"]} for c in calls])
+    return text
+
+
 vs = get_vector_store()
 
-# Chat UI
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-# Display chat history
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
 
 if prompt := st.chat_input("Ρωτήστε για δημόσιες δαπάνες... (π.χ. Ποιο υπουργείο έχει τις περισσότερες επισημάνσεις;)"):
+    history = st.session_state.messages[-HISTORY_TURNS:]
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        message_placeholder = st.empty()
-        message_placeholder.markdown("Αναζήτηση στη βάση γνώσεων...")
-
-        # 1. Query Analysis
-        analysis = analyze_query(prompt)
-        filters = analysis.get("filters", {})
-        semantic_query = analysis.get("semantic_query", prompt)
-
-        logger.info(f"Query: '{prompt}' → filters={filters}, semantic='{semantic_query}'")
-
-        # 2. Hybrid Search
-        try:
-            relevant_contracts = vs.hybrid_search(
-                query=semantic_query,
-                where_filters=filters if filters else None,
-                n_results=50,
-            )
-        except Exception as e:
-            logger.error(f"Hybrid search failed: {e}")
-            relevant_contracts = vs.search_contracts(prompt, n_results=20)
-
-        logger.info(f"Retrieved {len(relevant_contracts)} contracts before reranking.")
-
-        if not relevant_contracts:
-            response_text = "Δεν βρέθηκαν σχετικά αποτελέσματα για το ερώτημά σας."
-            message_placeholder.markdown(response_text)
-            st.session_state.messages.append({"role": "assistant", "content": response_text})
+        if DEMO_MODE:
+            reply = "**Λειτουργία επίδειξης** – ορίστε στοιχεία πρόσβασης σε LLM στο `.env` για να λειτουργήσει η συνομιλία."
         else:
-            # 3. Re-rank
-            relevant_contracts = vs.rerank_results(relevant_contracts, prompt, top_k=15)
+            with st.spinner("Ανάλυση δεδομένων..."):
+                reply = answer(prompt, history)
+        st.markdown(reply)
+        st.session_state.messages.append({"role": "assistant", "content": reply})
 
-            orgs = set(c.get("organization", "") for c in relevant_contracts)
-            risks = [c.get("risk_level", "") for c in relevant_contracts]
-            logger.info(f"After reranking: {len(relevant_contracts)} contracts, orgs={orgs}, risks={risks}")
-
-            # 4. Format context
-            context_text = format_contracts_as_context(relevant_contracts)
-            user_prompt = f"Context:\n{context_text}\n\nQuestion: {prompt}"
-
-            # 5. Ask LLM
-            message_placeholder.markdown("Ανάλυση δεδομένων...")
-            try:
-                answer = call_llm(RAG_SYSTEM_PROMPT, user_prompt)
-            except Exception as e:
-                logger.error(f"Chat LLM Error: {e}")
-                answer = f"Σφάλμα επικοινωνίας με το AI.\n\nΔεδομένα που βρέθηκαν:\n{context_text}"
-
-            # 6. Render
-            message_placeholder.markdown(answer)
-            st.session_state.messages.append({"role": "assistant", "content": answer})
-
-# Sidebar
-st.sidebar.markdown("""
+contract_count = f"{vs.collection.count():,}".replace(",", ".")
+st.sidebar.markdown(f"""
 ### CitizenGov
 
-Αυτόνομο σύστημα ελέγχου με ΤΝ που παρακολουθεί **~10.000 πραγματικές αποφάσεις** από 7 Ελληνικά Υπουργεία μέσω [Διαύγειας](https://diavgeia.gov.gr/).
+Αυτόνομο σύστημα ελέγχου με ΤΝ που παρακολουθεί **{contract_count} πραγματικές αποφάσεις** από 7 Ελληνικά Υπουργεία μέσω [Διαύγειας](https://diavgeia.gov.gr/).
 
 ---
 
@@ -193,6 +165,5 @@ st.sidebar.markdown("""
 
 **Τεχνολογία:**
 - ChromaDB + Sentence-Transformers
-- GPT-5.1 Έλεγχος & RAG
-- Υβριδική Αναζήτηση + Επανακατάταξη
+- GPT-5.x (Azure OpenAI): έλεγχος και ακριβή ερωτήματα στα δεδομένα
 """)

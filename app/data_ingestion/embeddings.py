@@ -1,9 +1,7 @@
-"""
-Module A, Task 2: Chunking & Embedding
-Uses sentence-transformers to embed contract descriptions and stores metadata in ChromaDB.
-"""
+"""The contracts in ChromaDB, embedded for semantic search."""
 import logging
-from typing import List, Dict, Any
+from functools import cached_property
+from typing import List, Dict, Any, Optional
 import chromadb
 from chromadb.config import Settings
 from sentence_transformers import SentenceTransformer
@@ -12,30 +10,45 @@ from app.config import CHROMA_HOST, CHROMA_PORT, CHROMA_COLLECTION, EMBEDDING_MO
 
 logger = logging.getLogger(__name__)
 
+class EmbeddingModelMismatch(RuntimeError):
+    """The collection holds vectors from a different embedding model than EMBEDDING_MODEL."""
+
+
 class VectorStore:
     def __init__(self):
         logger.info(f"Connecting to ChromaDB at {CHROMA_HOST}:{CHROMA_PORT}")
-        try:
-            self.client = chromadb.HttpClient(host=CHROMA_HOST, port=CHROMA_PORT)
-        except Exception as e:
-            logger.warning(f"Failed to connect to ChromaDB HTTP Client: {e}. Falling back to Ephemeral client for local testing.")
-            self.client = chromadb.EphemeralClient()
-
+        self.client = chromadb.HttpClient(
+            host=CHROMA_HOST, port=CHROMA_PORT, settings=Settings(anonymized_telemetry=False)
+        )
         self.collection = self.client.get_or_create_collection(name=CHROMA_COLLECTION)
+        self._check_embedding_model()
 
+    def _check_embedding_model(self):
+        """Refuse to mix embedding models: their vectors share a dimension but not a meaning."""
+        stored = (self.collection.metadata or {}).get("embedding_model")
+        if stored == EMBEDDING_MODEL:
+            return
+        if stored is None and self.collection.count() == 0:
+            self.collection.modify(metadata={"embedding_model": EMBEDDING_MODEL})
+            return
+        raise EmbeddingModelMismatch(
+            f"ChromaDB collection '{CHROMA_COLLECTION}' was embedded with "
+            f"'{stored or 'an unrecorded model'}', but EMBEDDING_MODEL is '{EMBEDDING_MODEL}'. "
+            "Wipe it (docker-compose down -v && docker-compose up -d chromadb) and re-ingest."
+        )
+
+    @cached_property
+    def encoder(self) -> SentenceTransformer:
+        """Loaded on first use, so read-only callers (Watchdog Map, /api/contracts) skip it."""
         logger.info(f"Loading embedding model: {EMBEDDING_MODEL}")
-        self.encoder = SentenceTransformer(EMBEDDING_MODEL)
+        return SentenceTransformer(EMBEDDING_MODEL)
 
     def ingest_contracts(self, contracts: List[Dict[str, Any]], batch_size: int = 500):
-        """
-        Embeds the contract descriptions and stores them with metadata in ChromaDB.
-        Deduplicates by ID and upserts in batches to avoid ChromaDB limits.
-        """
+        """Embed and upsert contracts, deduplicated by ID, in batches."""
         if not contracts:
             logger.warning("No contracts to ingest.")
             return
 
-        # Deduplicate by ID (keep the last occurrence)
         seen = {}
         for c in contracts:
             seen[str(c["id"])] = c
@@ -51,24 +64,35 @@ class VectorStore:
             text_to_embed = f"Contractor: {c.get('contractor', '')}. Description: {c.get('description', '')} Organization: {c.get('organization', '')}."
             documents.append(text_to_embed)
 
+            # ChromaDB rejects None metadata values, hence the `or` defaults.
             metadatas.append({
-                "contractor": c.get("contractor", ""),
-                "budget": float(c.get("budget", 0)),
-                "date": c.get("date", ""),
-                "organization": c.get("organization", ""),
-                "category": c.get("category", ""),
-                "risk_level": c.get("risk_level", "Low"),
-                "risk_summary": c.get("risk_summary", "")
+                "contractor": c.get("contractor") or "",
+                "contractor_afm": c.get("contractor_afm") or "",
+                "company_start_date": c.get("company_start_date") or "",
+                "company_profiles": c.get("company_profiles") or "",
+                "budget": float(c.get("budget") or 0),
+                "date": c.get("date") or "",
+                "organization": c.get("organization") or "",
+                "category": c.get("category") or "",
+                "risk_level": c.get("risk_level") or "Low",
+                "risk_summary": c.get("risk_summary") or "",
+                "risk_score": int(c.get("risk_score") or 0),
+                "risk_flags": c.get("risk_flags") or "",
+                "risk_reasons": c.get("risk_reasons") or "",
+                "amount_warning": c.get("amount_warning") or "",
+                **{field: c.get(field) or "" for field in (
+                    "decision_type", "cpv", "assignment_type", "unit_ids", "signer_ids", "publish_date",
+                    "adam", "related_adas", "related_payment_date", "related_commitment_date", "status", "currency",
+                    "signers")},
+                "corrected": bool(c.get("corrected")),
             })
 
             ids.append(str(c["id"]))
 
-        # Generate embeddings
         logger.info("Generating embeddings...")
         embeddings = self.encoder.encode(documents, show_progress_bar=True)
         embeddings_list = embeddings.tolist()
 
-        # Upsert in batches
         total = len(ids)
         for start in range(0, total, batch_size):
             end = min(start + batch_size, total)
@@ -82,182 +106,44 @@ class VectorStore:
 
         logger.info("Ingestion complete.")
 
-    def _build_where(self, filters: dict) -> dict:
-        """Build a ChromaDB where clause from filter dict.
-        ChromaDB supports: $eq, $ne, $gt, $gte, $lt, $lte, $in, $nin for metadata.
-        No $contains — use $eq for exact string match.
-        """
-        clauses = []
-        for key, value in filters.items():
-            if key == "organization":
-                # Full canonical name (e.g. "Υπουργείο Ψηφιακής Διακυβέρνησης")
-                clauses.append({"organization": {"$eq": value}})
-            elif key == "category":
-                clauses.append({"category": {"$eq": value}})
-            elif key == "risk_level":
-                clauses.append({"risk_level": {"$eq": value}})
-            elif key == "budget_min":
-                clauses.append({"budget": {"$gte": float(value)}})
-            elif key == "budget_max":
-                clauses.append({"budget": {"$lte": float(value)}})
+    def existing_ids(self, ids: List[str]) -> set:
+        """Return which of the given IDs are already stored."""
+        if not ids:
+            return set()
+        return set(self.collection.get(ids=ids, include=[])["ids"])
 
-        if len(clauses) == 0:
-            return None
-        elif len(clauses) == 1:
-            return clauses[0]
-        else:
-            return {"$and": clauses}
+    def get_contracts(self, ids: List[str]) -> List[Dict[str, Any]]:
+        """Return the stored contracts with these IDs (unknown IDs are skipped)."""
+        if not ids:
+            return []
+        result = self.collection.get(ids=ids, include=["metadatas", "documents"])
+        return [
+            self._to_contract(doc_id, metadata, document)
+            for doc_id, metadata, document in zip(result["ids"], result["metadatas"], result["documents"])
+        ]
 
-    def _query_chromadb(self, query_embedding, where, n_results):
-        """Run a ChromaDB query, return results or None on failure."""
-        kwargs = {"query_embeddings": query_embedding, "n_results": n_results}
-        if where:
-            kwargs["where"] = where
-        try:
-            results = self.collection.query(**kwargs)
-            if results and results.get("ids") and results["ids"][0]:
-                return results
-        except Exception as e:
-            logger.warning(f"ChromaDB query failed with where={where}: {e}")
-        return None
-
-    def _parse_results(self, results) -> List[Dict[str, Any]]:
-        """Parse ChromaDB results into contract dicts."""
-        contracts = []
-        for i in range(len(results["ids"][0])):
-            c = results["metadatas"][0][i].copy()
-            c["id"] = results["ids"][0][i]
-            doc = results["documents"][0][i] if results.get("documents") and results["documents"][0] else ""
-            c["description"] = doc.split("Description: ")[-1].split(" Organization:")[0] if doc else ""
-            if results.get("distances") and results["distances"][0]:
-                c["_distance"] = results["distances"][0][i]
-            contracts.append(c)
+    def list_contracts(self, limit: Optional[int] = None, page_size: int = 5_000) -> List[Dict[str, Any]]:
+        """Stored contracts (all if limit is None), in pages: one large get() exceeds SQLite's variable limit."""
+        contracts: List[Dict[str, Any]] = []
+        while limit is None or len(contracts) < limit:
+            size = page_size if limit is None else min(page_size, limit - len(contracts))
+            page = self.collection.get(limit=size, offset=len(contracts), include=["metadatas", "documents"])
+            contracts += [self._to_contract(i, m, d) for i, m, d in zip(page["ids"], page["metadatas"], page["documents"])]
+            if len(page["ids"]) < size:
+                break
         return contracts
 
+    @staticmethod
+    def _to_contract(doc_id: str, metadata: dict, document: Optional[str], distance: Optional[float] = None) -> Dict[str, Any]:
+        c = dict(metadata or {})
+        c["id"] = doc_id
+        c["description"] = document.split("Description: ")[-1].split(" Organization:")[0] if document else ""
+        if distance is not None:
+            c["_distance"] = distance
+        return c
+
     def search_contracts(self, query: str, n_results: int = 5) -> List[Dict[str, Any]]:
-        """Performs semantic search to find relevant contracts."""
-        query_embedding = self.encoder.encode([query]).tolist()
-        results = self.collection.query(query_embeddings=query_embedding, n_results=n_results)
-        if not results or not results.get("ids") or not results["ids"][0]:
-            return []
-        return self._parse_results(results)
-
-    def hybrid_search(self, query: str, where_filters: dict = None, n_results: int = 50) -> List[Dict[str, Any]]:
-        """
-        Performs semantic search with optional ChromaDB metadata filters.
-        Uses progressive fallback: tries all filters first, then loosens progressively.
-        """
-        query_embedding = self.encoder.encode([query]).tolist()
-
-        if not where_filters:
-            # No filters — pure semantic search
-            results = self._query_chromadb(query_embedding, None, n_results)
-            if results:
-                logger.info(f"Pure semantic search returned {len(results['ids'][0])} results.")
-                return self._parse_results(results)
-            return []
-
-        # Strategy 1: Try all filters combined
-        where = self._build_where(where_filters)
-        logger.info(f"Hybrid search with filters: {where_filters} → where={where}")
-        results = self._query_chromadb(query_embedding, where, n_results)
-        if results:
-            count = len(results["ids"][0])
-            logger.info(f"All filters matched: {count} results.")
-            return self._parse_results(results)
-
-        # Strategy 2: Try each filter individually and merge results
-        logger.info("All filters returned 0 results. Trying individual filters...")
-        all_contracts = {}
-        for key in where_filters:
-            single_where = self._build_where({key: where_filters[key]})
-            results = self._query_chromadb(query_embedding, single_where, n_results)
-            if results:
-                for c in self._parse_results(results):
-                    all_contracts[c["id"]] = c
-                logger.info(f"  Filter '{key}={where_filters[key]}' returned {len(results['ids'][0])} results.")
-            else:
-                logger.info(f"  Filter '{key}={where_filters[key]}' returned 0 results.")
-
-        if all_contracts:
-            logger.info(f"Individual filters produced {len(all_contracts)} unique results.")
-            return list(all_contracts.values())
-
-        # Strategy 3: Pure semantic fallback
-        logger.warning("All filters failed. Falling back to pure semantic search.")
-        results = self._query_chromadb(query_embedding, None, n_results)
-        if results:
-            return self._parse_results(results)
-        return []
-
-    def rerank_results(self, results: List[Dict], query: str, top_k: int = 15) -> List[Dict]:
-        """
-        Re-ranks search results by combining semantic similarity, budget relevance,
-        and risk relevance.
-        """
-        if not results:
-            return []
-
-        import unicodedata
-        def _strip(t):
-            return ''.join(c for c in unicodedata.normalize('NFKD', t) if not unicodedata.combining(c))
-        query_lower = _strip(query.lower())
-        mentions_money = any(kw in query_lower for kw in [
-            "budget", "cost", "expensive", "spend", "money", "euro", "€",
-            "million", "thousand", "προϋπολογισμ", "δαπάν", "κόστ", "ακριβ",
-            "ποσό", "ποσα", "εκατομμύρ", "χιλιάδ",
-        ])
-        mentions_risk = any(kw in query_lower for kw in [
-            "risk", "fraud", "suspicious", "flagged", "anomal", "danger",
-            "κίνδυν", "ρίσκ", "ύποπτ", "υποπτ", "επικίνδυν", "απάτ", "παράνομ",
-            "παρατυπ", "επισημαν", "προβλημ", "ανωμαλ", "υψηλ",
-        ])
-
-        scored = []
-        for c in results:
-            # Base score: inverse of distance (lower distance = higher similarity)
-            distance = c.get("_distance", 1.0)
-            # ChromaDB L2 distances are >= 0; normalize to a 0-1 similarity
-            similarity_score = 1.0 / (1.0 + distance)
-
-            budget_boost = 0.0
-            if mentions_money:
-                budget = float(c.get("budget", 0))
-                if budget >= 500_000:
-                    budget_boost = 0.2
-                elif budget >= 100_000:
-                    budget_boost = 0.1
-
-            risk_boost = 0.0
-            if mentions_risk:
-                risk = c.get("risk_level", "Low")
-                if risk == "High":
-                    risk_boost = 0.3
-                elif risk == "Medium":
-                    risk_boost = 0.15
-
-            total_score = similarity_score + budget_boost + risk_boost
-            scored.append((total_score, c))
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-
-        # Remove internal _distance key and return top_k
-        top_results = []
-        for _, c in scored[:top_k]:
-            clean = {k: v for k, v in c.items() if not k.startswith("_")}
-            top_results.append(clean)
-
-        return top_results
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    from app.data_ingestion.scraper import fetch_contracts
-
-    contracts = fetch_contracts(use_mock_data=True)
-    vs = VectorStore()
-    vs.ingest_contracts(contracts)
-
-    print("\n--- Testing Search ---")
-    res = vs.search_contracts("computer repairs", n_results=2)
-    for r in res:
-        print(f"[{r['id']}] {r['contractor']} - €{r['budget']} - {r['description'][:50]}...")
+        """The stored contracts closest in meaning to the query, nearest first."""
+        found = self.collection.query(query_embeddings=self.encoder.encode([query]).tolist(), n_results=n_results)
+        return [self._to_contract(doc_id, metadata, document, distance) for doc_id, metadata, document, distance
+                in zip(found["ids"][0], found["metadatas"][0], found["documents"][0], found["distances"][0])]
