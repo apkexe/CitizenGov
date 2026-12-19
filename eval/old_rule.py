@@ -1,7 +1,4 @@
-"""
-Module B, Task 1: Rule Definition
-Basic rule engine computing averages and flagging anomalous contracts.
-"""
+"""CitizenGov's original rule, kept as a baseline: amount > 3x its category's average and > €10,000."""
 import logging
 from typing import List, Dict, Any
 
@@ -10,10 +7,7 @@ from app.data_ingestion.scraper import DEFAULT_CATEGORY
 
 logger = logging.getLogger(__name__)
 
-# Mean budget per category over the 3,284 cached Δ.1 decisions
-# (scripts/audited_contracts_cache.json), rounded to €100.
-# Used as fallback when evaluating small batches (e.g. single contracts from n8n).
-# Keys must match app.data_ingestion.scraper.CATEGORIES.
+# Mean budget per category, for batches too small to compare within
 BASELINE_AVERAGES = {
     "IT Services": 150200,
     "Construction": 50900,
@@ -31,12 +25,7 @@ MIN_PEERS = 4
 
 
 def evaluate_rules(contracts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Flags contracts whose budget exceeds their category average by a given
-    multiplier (e.g. 300%). The average excludes the contract itself, so an
-    outlier cannot hide by inflating its own benchmark.
-    Updates the contract dict in-place with preliminary risk levels.
-    """
+    """Flag in place contracts above `multiplier` x their category's average, excluding themselves."""
     if not contracts:
         return []
 
@@ -60,13 +49,11 @@ def evaluate_rules(contracts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             avg = BASELINE_AVERAGES.get(cat, 0)
             benchmark = f"historical {cat} average"
 
-        # Default baseline
         c["risk_level"] = "Low"
         c["risk_summary"] = "Within standard budget expectations."
 
-        # Anomaly rule: Budget is X times higher than average AND budget > 10000
         if avg > 0 and budget > (avg * ANOMALY_MULTIPLIER) and budget > 10000:
-            c["risk_level"] = "Medium"  # The LLM will escalate this to High if warranted
+            c["risk_level"] = "Medium"
             c["risk_summary"] = f"Rule Flag: Budget (€{budget:,.0f}) is {budget/avg:.1f}x higher than the {benchmark} (€{avg:,.0f}). Sent to AI Watchdog for review."
             flagged_count += 1
 

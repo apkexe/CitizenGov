@@ -15,6 +15,11 @@ def test_organization_id_is_mapped_to_a_ministry():
     assert api.to_contract(payload.model_dump())["organization"] == ORG_ID_TO_LABEL["6"]
 
 
+def test_contractor_tax_ids_are_kept():
+    payload = api.DiavgeiaPayload(ada="A", subject="s", issue_date=1, contractor_afm="094019245,998158101")
+    assert api.to_contract(payload.model_dump())["contractor_afm"] == "094019245,998158101"
+
+
 def test_organization_label_is_kept_without_an_id():
     payload = api.DiavgeiaPayload(ada="A", subject="s", issue_date="2026-02-18", organization="Δήμος Χ")
     assert api.to_contract(payload.model_dump())["organization"] == "Δήμος Χ"
@@ -27,6 +32,9 @@ class FakeStore:
 
     def existing_ids(self, ids):
         return self.stored & set(ids)
+
+    def list_contracts(self, limit=None):
+        return []
 
     def ingest_contracts(self, contracts):
         self.ingested.extend(contracts)
