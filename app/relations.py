@@ -14,6 +14,7 @@ from app.text_utils import normalize
 
 SAME_NAME = "Ίδιο ονοματεπώνυμο"
 SAME_SURNAME = "Ίδιο επώνυμο"
+FATHER_NAME = "Ίδιο επώνυμο, πατρώνυμο το όνομα του υπογράφοντος"
 
 # Latin letters typed for their Greek look-alikes
 _LOOKALIKES = str.maketrans("abehikmnoptxyz", "αβεηικμνορτχυζ")
@@ -123,10 +124,26 @@ def company_profiles(contracts: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str,
     return profiles
 
 
+def person_match(last: str, first: str, person: str, first_name_keys: Set[str]) -> str:
+    """name_match for a ΓΕΜΗ person, written SURNAME FIRST(S) FATHER: a first name found only in the
+    father's name (the last of three or more words) is FATHER_NAME, a possible parent and child."""
+    match = name_match(last, first, person, first_name_keys)
+    words_ = person.split()
+    if match == SAME_NAME and len(words_) >= 3 and name_match(last, first, " ".join(words_[:-1]), first_name_keys) != SAME_NAME:
+        return FATHER_NAME
+    return match
+
+
 def registry_matches(last: str, first: str, profile: Dict[str, Any], first_name_keys: Set[str]) -> List[Dict[str, Any]]:
     """The vendor's ΓΕΜΗ owners and board members whose name matches the official's."""
     return [{**person, "match": match} for person in profile.get("persons", [])
-            if (match := name_match(last, first, person["name"], first_name_keys))]
+            if (match := person_match(last, first, person["name"], first_name_keys))]
+
+
+def registry_match(last: str, first: str, profile: Dict[str, Any], first_name_keys: Set[str]) -> str:
+    """The strongest match between the official and any one of the vendor's ΓΕΜΗ persons."""
+    found = {m["match"] for m in registry_matches(last, first, profile, first_name_keys)}
+    return next((m for m in (SAME_NAME, FATHER_NAME, SAME_SURNAME) if m in found), "")
 
 
 def sister_companies(afm: str, profiles: Dict[str, Dict[str, Any]]) -> Dict[str, List[str]]:
