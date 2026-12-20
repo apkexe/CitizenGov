@@ -141,19 +141,23 @@ for contracts whose contractors have no stored ΓΕΜΗ profile yet.
 
 ### Officials and vendors with the same name (December 2026)
 
-`python eval/evaluate_relations.py leads.csv`: how often the signing official's name appears in the
-vendor's name, against chance. Chance is measured by shuffling which official signed which award, 200
-times, within the ministry and within the issuing unit (which keeps local officials with local vendors).
+`python eval/evaluate_relations.py <leads_dir>`: how often the signing official's name appears in the
+vendor's name, and among the vendor's ΓΕΜΗ owners and board members (one person at a time), against
+chance. Chance is measured by shuffling which official signed which award, 200 times, within the
+ministry and within the issuing unit (which keeps local officials with local vendors).
 
-| 23,999 signed awards with a named contractor (873 officials, 5,861 vendors) | Awards with a name match |
-|---|---|
-| Real pairs | 0.138% (6 pairs of 9,544; all surname only; none signed by the political leadership) |
-| Officials shuffled within the ministry | 0.031% (95%: 0.013–0.054%): the real rate is 4.5x chance |
-| Officials shuffled within the issuing unit | 0.143% (95%: 0.125–0.163%): the real rate is 1.0x chance |
+| Awards with a match | In the vendor's name | Among the vendor's ΓΕΜΗ persons |
+|---|---|---|
+| Signed awards compared | 23,999 | 15,360 (vendors with persons listed) |
+| Real pairs | 0.138% (6 pairs) | 0.137% (8 person matches) |
+| Officials shuffled within the ministry | 0.031%: real is 4.5x | 0.091%: real is 1.5x |
+| Officials shuffled within the issuing unit | 0.143%: real is 1.0x | 0.163%: real is 0.8x |
 
-The matches are more frequent than chance across a ministry, but not within an issuing unit: surnames
-cluster by region, and local officials sign for local vendors. So a match in the vendor's *name* is
-not evidence of a relationship; each of the six is a lead to check by hand. The stronger test compares
-the official with the vendor's owners and board members in ΓΕΜΗ, once `scripts/add_company_profiles.py`
-has stored them. The leads file names real people: keep it
+No official shares a full name with a vendor or with any of 10,348 ΓΕΜΗ owners and board members of
+5,497 registered vendors; every match is a shared surname, plus one person whose father bears the
+official's full name (ΓΕΜΗ writes persons as surname, first name(s), father's name). None involves the
+political leadership. The rates beat chance across a ministry but not within an issuing unit:
+surnames cluster by region, and local officials sign for local vendors. So the data shows no
+relationship signal beyond geography; each of the 14 matches is a lead to check by hand (6 of the 8
+ΓΕΜΗ persons held their role during the pair's awards). The leads files name real people: keep them
 outside the repository.

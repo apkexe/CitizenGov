@@ -5,7 +5,7 @@ import pytest
 
 from app import relations
 from app.data_ingestion import scraper, signers
-from app.relations import SAME_NAME, SAME_SURNAME, name_key, name_match
+from app.relations import FATHER_NAME, SAME_NAME, SAME_SURNAME, name_key, name_match
 
 FIRST_NAMES = {name_key(n) for n in ("ΓΕΩΡΓΙΟΣ", "ΗΛΙΑΣ", "ΜΑΡΙΑ")}
 
@@ -35,6 +35,16 @@ def test_a_surname_made_from_a_first_name_needs_the_first_name_too():
 
 def test_one_word_is_not_both_surname_and_first_name():
     assert name_match("ΓΕΩΡΓΙΟΥ", "ΓΕΩΡΓΙΟΣ", "ΓΕΩΡΓΙΟΥ ΑΕ", FIRST_NAMES) == ""
+
+
+@pytest.mark.parametrize("person, match", [
+    ("ΔΗΜΟΠΟΥΛΟΣ ΔΗΜΗΤΡΙΟΣ ΕΥΑΓΓΕΛΟΣ", SAME_NAME),
+    ("ΔΗΜΟΠΟΥΛΟΣ ΕΥΑΓΓΕΛΟΣ ΔΗΜΗΤΡΙΟΣ", FATHER_NAME),       # the person's father bears the official's name
+    ("ΔΗΜΟΠΟΥΛΟΥ ΜΑΡΙΑ ΓΕΩΡΓΙΟΣ", SAME_SURNAME),
+    ("ΔΗΜΟΠΟΥΛΟΣ ΔΗΜΗΤΡΙΟΣ", SAME_NAME),                   # no father's name given
+])
+def test_registry_persons_are_surname_first_names_father(person, match):
+    assert relations.person_match("ΔΗΜΟΠΟΥΛΟΣ", "ΔΗΜΗΤΡΙΟΣ", person, FIRST_NAMES) == match
 
 
 def test_contractor_names_split_per_tax_id():
