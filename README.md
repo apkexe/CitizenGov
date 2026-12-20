@@ -1,9 +1,6 @@
 # CitizenGov - AI-Powered Public Procurement Watchdog
 
-CitizenGov is an AI-powered transparency platform that monitors Greek public sector contracts for signs of fraud, waste, and financial irregularities. It ingests procurement data from [Diavgeia](https://diavgeia.gov.gr/), runs automated anomaly detection, performs AI-driven auditing via GPT-5.x on Azure OpenAI, and presents the results through a Streamlit dashboard: a chat that answers with exact queries over all contracts, a risk map, and a view of the officials who sign each vendor's awards.
-
-Built for **Netcompany Hackathon Thessaloniki 2026** — Challenge 2: AI-Powered Knowledge Base System.
-
+CitizenGov is an AI-powered transparency platform that monitors Greek public sector contracts for signs of fraud, waste, and financial irregularities. It ingests procurement data from [Diavgeia](https://diavgeia.gov.gr/), runs automated anomaly detection, performs AI-driven auditing, and presents the results through a Streamlit dashboard: a chat that answers with exact queries over all contracts, a risk map, and a view of the officials who sign each vendor's awards.
 ---
 
 ## Table of Contents
